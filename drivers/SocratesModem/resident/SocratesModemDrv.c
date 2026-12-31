@@ -345,6 +345,7 @@ typedef struct _SOCRATES_MODEM_CTX {
     uint32_t sms_storage;   /* WMS_STORAGE_UIM / WMS_STORAGE_NV */
     int      sms_inited;
     int      sms_init_fail_logged;
+    LARGE_INTEGER sms_init_retry;
     uint32_t wms_ind_head;
     uint32_t wms_ind_tail;
     uint32_t wms_ind_count;
@@ -2978,7 +2979,7 @@ restart_mpss:;
         c->svc_count = 0; c->core_svc_mask = 0;
         c->dms_node = 0; c->dms_port = 0; c->nas_node = 0; c->nas_port = 0;
         c->uim_node = 0; c->uim_port = 0; c->usim_prov_sent = 0; c->online_sent = 0;
-        c->wms_node = 0; c->wms_port = 0; c->sms_inited = 0; c->sms_init_fail_logged = 0;
+        c->wms_node = 0; c->wms_port = 0; c->sms_inited = 0; c->sms_init_fail_logged = 0; c->sms_init_retry.QuadPart = 0;
         {
             KIRQL wms_irql;
             KeAcquireSpinLock(&c->wms_ind_lock, &wms_irql);
@@ -4093,6 +4094,11 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
 
     if (c->sms_inited) return 1;
     if (!wms_ready_to_init(c)) return 0;
+    {
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        if (c->sms_init_retry.QuadPart != 0 && now.QuadPart < c->sms_init_retry.QuadPart) return 0;
+    }
 
     /* 1. Bind WMS to the primary subscription (best effort). */
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &zero, 1u);
@@ -4173,10 +4179,13 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
             mlog_str(c, "\r\n");
             mlog_flush(c);
         }
+        KeQuerySystemTime(&c->sms_init_retry);
+        c->sms_init_retry.QuadPart += 15LL * 10000000LL;
         return 0;
     }
 
     c->sms_inited = 1;
+    c->sms_init_retry.QuadPart = 0;
     mlog_str(c, "[SMS] WMS ready storage=");
     mlog_str(c, c->sms_storage == WMS_STORAGE_NV ? "NV" : "UIM");
     mlog_str(c, "\r\n");
@@ -4586,6 +4595,7 @@ static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STA
         KeReleaseSpinLock(&c->status_lock, irql);
         c->sms_inited = 0;
         c->sms_init_fail_logged = 0;
+        c->sms_init_retry.QuadPart = 0;
         {
             KIRQL wms_irql;
             KeAcquireSpinLock(&c->wms_ind_lock, &wms_irql);
