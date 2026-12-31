@@ -31,6 +31,9 @@
 #define MBIM_STATUS_RADIO_POWER_OFF         20u
 #define MBIM_STATUS_INVALID_PARAMETERS      21u
 #define MBIM_STATUS_OPERATION_NOT_ALLOWED   25u
+#define MBIM_STATUS_READ_FAILURE            0x16u
+#define MBIM_STATUS_WRITE_FAILURE           0x17u
+#define MBIM_STATUS_INVALID_DEVICE_SERVICE_OPERATION 0x22u
 
 /* MBIM Command Types */
 #define MBIM_CMD_QUERY              0u
@@ -60,6 +63,13 @@
 #define MBIM_CID_IP_PACKET_FILTERS          23u
 #define MBIM_CID_MULTICARRIER_PROVIDERS     24u
 
+/* UUID_SMS (533fbeeb-14fe-4467-9f90-33a223e56c3f) CIDs */
+#define MBIM_CID_SMS_CONFIGURATION          1u
+#define MBIM_CID_SMS_READ                   2u
+#define MBIM_CID_SMS_SEND                   3u
+#define MBIM_CID_SMS_DELETE                 4u
+#define MBIM_CID_SMS_MESSAGE_STORE_STATUS   5u
+
 /* UUID_BASIC_CONNECT_EXT (Microsoft MBIMEx) CIDs */
 #define MBIM_CID_MS_PROVISIONED_CONTEXT_V2  1u
 #define MBIM_CID_MS_NETWORK_BLACKLIST       2u
@@ -88,6 +98,10 @@
 static const uint8_t kUuidBasicConnect[16] = {
     0xA2, 0x89, 0xCC, 0x33, 0xBC, 0xBB, 0x8B, 0x4F,
     0xB6, 0xB0, 0x13, 0x3E, 0xC2, 0xAA, 0xE6, 0xDF
+};
+static const uint8_t kUuidSms[16] = {
+    0x53, 0x3F, 0xBE, 0xEB, 0x14, 0xFE, 0x44, 0x67,
+    0x9F, 0x90, 0x33, 0xA2, 0x23, 0xE5, 0x6C, 0x3F
 };
 static const uint8_t kUuidBasicConnectExt[16] = {
     0x3D, 0x01, 0xDC, 0xC5, 0xFE, 0xF5, 0x4D, 0x05,

@@ -53,9 +53,12 @@ typedef struct _SNET_DEVICE_CTX {
     PVOID                   CbReg;
     SOCRATES_MODEM_TX_FN    TxFn;
     SOCRATES_MODEM_CTRL_FN  CtrlFn;
+    SOCRATES_MODEM_SMS_FN   SmsFn;
     void                   *ModemCtx;
     volatile LONG           TxInFlight;
     volatile LONG           CtrlInFlight;
+    volatile LONG           SmsInFlight;
+    SOCRATES_SMS_XFER      *SmsBuf;
 
     /* NetAdapterCx RX queue + staging ring */
     KSPIN_LOCK              RxLock;
@@ -381,6 +384,21 @@ static int SnetCallModemCtrl(SNET_DEVICE_CTX *d, uint32_t cmd, SOCRATES_WWAN_STA
     return ok;
 }
 
+static int SnetCallModemSms(SNET_DEVICE_CTX *d, SOCRATES_SMS_XFER *xf)
+{
+    if (!d || !xf) return 0;
+    KIRQL irql;
+    KeAcquireSpinLock(&d->BridgeLock, &irql);
+    SOCRATES_MODEM_SMS_FN fn = d->SmsFn;
+    void *mctx = d->ModemCtx;
+    if (fn && mctx) InterlockedIncrement(&d->SmsInFlight);
+    KeReleaseSpinLock(&d->BridgeLock, irql);
+    if (!fn || !mctx) return 0;
+    int ok = fn(mctx, xf);
+    InterlockedDecrement(&d->SmsInFlight);
+    return ok;
+}
+
 static void SnetRxFromModem(void *net_ctx, uint8_t mux_id, const uint8_t *ip_pkt, uint32_t ip_len)
 {
     UNREFERENCED_PARAMETER(mux_id);
@@ -437,6 +455,7 @@ static VOID SnetBridgeCallback(PVOID CallbackContext, PVOID Argument1, PVOID Arg
         KeAcquireSpinLock(&d->BridgeLock, &irql);
         d->TxFn = msg->tx_fn;
         d->CtrlFn = msg->ctrl_fn;
+        d->SmsFn = msg->sms_fn;
         d->ModemCtx = msg->modem_ctx;
         KeReleaseSpinLock(&d->BridgeLock, irql);
         msg->rx_fn = SnetRxFromModem;
@@ -448,10 +467,12 @@ static VOID SnetBridgeCallback(PVOID CallbackContext, PVOID Argument1, PVOID Arg
         KeAcquireSpinLock(&d->BridgeLock, &irql);
         d->TxFn = NULL;
         d->CtrlFn = NULL;
+        d->SmsFn = NULL;
         d->ModemCtx = NULL;
         KeReleaseSpinLock(&d->BridgeLock, irql);
         while (InterlockedCompareExchange(&d->TxInFlight, 0, 0) > 0 ||
-               InterlockedCompareExchange(&d->CtrlInFlight, 0, 0) > 0) {
+               InterlockedCompareExchange(&d->CtrlInFlight, 0, 0) > 0 ||
+               InterlockedCompareExchange(&d->SmsInFlight, 0, 0) > 0) {
             YieldProcessor();
         }
         KeSetEvent(&d->WorkEvent, IO_NO_INCREMENT, FALSE);
@@ -482,6 +503,7 @@ static VOID SnetAttachModem(SNET_DEVICE_CTX *d)
         KeAcquireSpinLock(&d->BridgeLock, &irql);
         d->TxFn = msg.tx_fn;
         d->CtrlFn = msg.ctrl_fn;
+        d->SmsFn = msg.sms_fn;
         d->ModemCtx = msg.modem_ctx;
         KeReleaseSpinLock(&d->BridgeLock, irql);
     }
@@ -502,10 +524,12 @@ static VOID SnetDetachModem(SNET_DEVICE_CTX *d)
     KeAcquireSpinLock(&d->BridgeLock, &irql);
     d->TxFn = NULL;
     d->CtrlFn = NULL;
+    d->SmsFn = NULL;
     d->ModemCtx = NULL;
     KeReleaseSpinLock(&d->BridgeLock, irql);
     while (InterlockedCompareExchange(&d->TxInFlight, 0, 0) > 0 ||
-           InterlockedCompareExchange(&d->CtrlInFlight, 0, 0) > 0) {
+           InterlockedCompareExchange(&d->CtrlInFlight, 0, 0) > 0 ||
+           InterlockedCompareExchange(&d->SmsInFlight, 0, 0) > 0) {
         YieldProcessor();
     }
     if (d->CbReg) { ExUnregisterCallback(d->CbReg); d->CbReg = NULL; }
@@ -567,7 +591,7 @@ static uint32_t SnetBuildDeviceCapsExact(const SOCRATES_WWAN_STATE *st, uint8_t 
     mbim_wr32(buf + 8,  1u); /* NoVoice */
     mbim_wr32(buf + 12, 2u); /* SimRemovable */
     mbim_wr32(buf + 16, MBIM_DC_5G_NSA | MBIM_DC_LTE | MBIM_DC_UMTS | MBIM_DC_HSDPA | MBIM_DC_HSUPA | MBIM_DC_EDGE | MBIM_DC_GPRS);
-    mbim_wr32(buf + 20, 0u);
+    mbim_wr32(buf + 20, 0x03u); /* SmsCaps: PDU receive + PDU send */
     mbim_wr32(buf + 24, 0u);
     mbim_wr32(buf + 28, 1u);
     len = mbim_append_ascii_as_utf16(buf, &cur, "860000000000001", cap, &off);
@@ -644,7 +668,7 @@ static uint32_t SnetBuildDeviceCapsV2(const SOCRATES_WWAN_STATE *st, uint8_t *bu
     mbim_wr32(buf + 8,  1u); /* NoVoice */
     mbim_wr32(buf + 12, 2u); /* SimRemovable */
     mbim_wr32(buf + 16, MBIM_DC_5G_NSA | MBIM_DC_LTE | MBIM_DC_UMTS | MBIM_DC_HSDPA | MBIM_DC_HSUPA | MBIM_DC_EDGE | MBIM_DC_GPRS);
-    mbim_wr32(buf + 20, 0u);
+    mbim_wr32(buf + 20, 0x03u); /* SmsCaps: PDU receive + PDU send */
     mbim_wr32(buf + 24, 0u);
     mbim_wr32(buf + 28, 1u);
     len = mbim_append_ascii_as_utf16(buf, &cur, "860000000000001", cap, &off);
@@ -863,19 +887,24 @@ static uint32_t SnetBuildProvisionedContexts(const SOCRATES_WWAN_STATE *st, uint
 
 static uint32_t SnetBuildDeviceServices(uint8_t *buf)
 {
-    /* Advertise UUID_BASIC_CONNECT + UUID_BASIC_CONNECT_EXT (Multi-SIM + MBIMEx Version) */
+    /* Advertise UUID_BASIC_CONNECT + UUID_SMS + UUID_BASIC_CONNECT_EXT (Multi-SIM + MBIMEx Version) */
     static const uint32_t kBcCids[] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,19,20,21,22,23 };
+    static const uint32_t kSmsCids[] = { 1,2,3,4,5 };
     static const uint32_t kExtCids[] = { 5, 6, 7, 8, 15 };
     uint32_t bc_sz  = 28u + (uint32_t)sizeof(kBcCids);
+    uint32_t sms_sz = 28u + (uint32_t)sizeof(kSmsCids);
     uint32_t ext_sz = 28u + (uint32_t)sizeof(kExtCids);
+    uint32_t nsvc   = 3u;
 
-    mbim_wr32(buf + 0, 2u); /* DeviceServicesCount */
+    mbim_wr32(buf + 0, nsvc); /* DeviceServicesCount */
     mbim_wr32(buf + 4, 0u); /* MaxDssSessions */
 
-    uint32_t off0 = 8u + 2u * 8u; /* 24 */
+    uint32_t off0 = 8u + nsvc * 8u; /* 32 */
     uint32_t off1 = off0 + bc_sz;
+    uint32_t off2 = off1 + sms_sz;
     mbim_wr32(buf + 8,  off0); mbim_wr32(buf + 12, bc_sz);
-    mbim_wr32(buf + 16, off1); mbim_wr32(buf + 20, ext_sz);
+    mbim_wr32(buf + 16, off1); mbim_wr32(buf + 20, sms_sz);
+    mbim_wr32(buf + 24, off2); mbim_wr32(buf + 28, ext_sz);
 
     uint8_t *s0 = buf + off0;
     memcpy(s0, kUuidBasicConnect, 16u);
@@ -885,13 +914,20 @@ static uint32_t SnetBuildDeviceServices(uint8_t *buf)
     memcpy(s0 + 28, kBcCids, sizeof(kBcCids));
 
     uint8_t *s1 = buf + off1;
-    memcpy(s1, kUuidBasicConnectExt, 16u);
+    memcpy(s1, kUuidSms, 16u);
     mbim_wr32(s1 + 16, 0u);
     mbim_wr32(s1 + 20, 0u);
-    mbim_wr32(s1 + 24, (uint32_t)(sizeof(kExtCids) / 4u));
-    memcpy(s1 + 28, kExtCids, sizeof(kExtCids));
+    mbim_wr32(s1 + 24, (uint32_t)(sizeof(kSmsCids) / 4u));
+    memcpy(s1 + 28, kSmsCids, sizeof(kSmsCids));
 
-    return off1 + ext_sz;
+    uint8_t *s2 = buf + off2;
+    memcpy(s2, kUuidBasicConnectExt, 16u);
+    mbim_wr32(s2 + 16, 0u);
+    mbim_wr32(s2 + 20, 0u);
+    mbim_wr32(s2 + 24, (uint32_t)(sizeof(kExtCids) / 4u));
+    memcpy(s2 + 28, kExtCids, sizeof(kExtCids));
+
+    return off2 + ext_sz;
 }
 
 /* ============================================================================
@@ -903,6 +939,261 @@ static VOID SnetSendUnsolicited(SNET_DEVICE_CTX *d, const uint8_t uuid[16], uint
     uint8_t frame[SNET_MBIM_MAX_MSG];
     uint32_t flen = mbim_wrap_indicate(frame, sizeof(frame), uuid, cid, info, len);
     if (flen) SnetPushMbimMsg(d, frame, flen);
+}
+
+/* ============================================================================
+ * MBIM SMS service (UUID_SMS) <-> SocratesModem QMI WMS
+ * ========================================================================== */
+static uint32_t SnetSmsMapStatus(uint32_t st)
+{
+    switch (st) {
+    case SOCRATES_SMS_STATUS_OK:      return MBIM_STATUS_SUCCESS;
+    case SOCRATES_SMS_STATUS_INVALID: return MBIM_STATUS_INVALID_PARAMETERS;
+    case SOCRATES_SMS_STATUS_NOSVC:   return MBIM_STATUS_NO_DEVICE_SUPPORT;
+    case SOCRATES_SMS_STATUS_NOTREADY:return MBIM_STATUS_NOT_INITIALIZED;
+    case SOCRATES_SMS_STATUS_READFAIL:return MBIM_STATUS_READ_FAILURE;
+    default:                          return MBIM_STATUS_FAILURE;
+    }
+}
+
+static uint32_t SnetBuildSmsConfig(const SOCRATES_SMS_XFER *xf, uint8_t *buf, uint32_t cap)
+{
+    uint32_t cur = 24u, off = 0u, len = 0u;
+    if (cap < 24u) return 0u;
+    memset(buf, 0, 24u);
+    mbim_wr32(buf + 0u, xf->StorageState);
+    mbim_wr32(buf + 4u, SOCRATES_SMS_FORMAT_PDU);
+    mbim_wr32(buf + 8u, xf->MaxMessageCount);
+    mbim_wr32(buf + 12u, 0u); /* CdmaShortMessageSize */
+    len = mbim_append_ascii_as_utf16(buf, &cur, xf->Smsc, cap, &off);
+    mbim_wr32(buf + 16u, off);
+    mbim_wr32(buf + 20u, len);
+    return cur;
+}
+
+static uint32_t SnetBuildSmsReadInfo(const SOCRATES_SMS_XFER *xf, uint8_t *buf, uint32_t cap)
+{
+    uint32_t n = xf->Count, actual = 0u;
+    uint32_t rec_off[SOCRATES_SMS_MAX_RECORDS];
+    uint32_t rec_sz[SOCRATES_SMS_MAX_RECORDS];
+    if (n > SOCRATES_SMS_MAX_RECORDS) n = SOCRATES_SMS_MAX_RECORDS;
+    if (cap < 8u) return 0u;
+    if (n > (cap - 8u) / 8u) n = (cap - 8u) / 8u;
+    uint32_t reserved = 8u + n * 8u;
+    uint32_t pos = reserved;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const SOCRATES_SMS_RECORD *r = &xf->Records[i];
+        uint32_t plen = r->PduLen;
+        uint32_t rec_size, aligned;
+        if (plen > SOCRATES_SMS_MAX_PDU) plen = SOCRATES_SMS_MAX_PDU;
+        rec_size = 16u + plen;
+        aligned = (rec_size + 3u) & ~3u;
+        if (aligned > cap - pos) break;
+        memset(buf + pos, 0, aligned);
+        mbim_wr32(buf + pos + 0u, r->Index);
+        mbim_wr32(buf + pos + 4u, r->Status);
+        mbim_wr32(buf + pos + 8u, 16u);
+        mbim_wr32(buf + pos + 12u, plen);
+        if (plen > 0u) memcpy(buf + pos + 16u, r->Pdu, plen);
+        rec_off[actual] = pos;
+        rec_sz[actual] = rec_size;
+        pos += aligned;
+        actual++;
+    }
+    uint32_t final_pairs = 8u + actual * 8u;
+    uint32_t shift = reserved - final_pairs;
+    if (shift > 0u && pos > reserved) {
+        memmove(buf + final_pairs, buf + reserved, pos - reserved);
+    }
+    pos -= shift;
+    mbim_wr32(buf + 0u, SOCRATES_SMS_FORMAT_PDU);
+    mbim_wr32(buf + 4u, actual);
+    for (uint32_t i = 0u; i < actual; ++i) {
+        mbim_wr32(buf + 8u + i * 8u, rec_off[i] - shift);
+        mbim_wr32(buf + 12u + i * 8u, rec_sz[i]);
+    }
+    return pos;
+}
+
+static uint32_t SnetBuildSmsReadSingle(uint32_t index, uint32_t status,
+                                       const uint8_t *pdu, uint32_t plen,
+                                       uint8_t *buf, uint32_t cap)
+{
+    uint32_t rec_size, aligned;
+    if (plen > SOCRATES_SMS_MAX_PDU) return 0u;
+    rec_size = 16u + plen;
+    aligned = (rec_size + 3u) & ~3u;
+    if (16u + aligned > cap) return 0u;
+    memset(buf, 0, 16u + aligned);
+    mbim_wr32(buf + 0u, SOCRATES_SMS_FORMAT_PDU);
+    mbim_wr32(buf + 4u, 1u);
+    mbim_wr32(buf + 8u, 16u);
+    mbim_wr32(buf + 12u, rec_size);
+    mbim_wr32(buf + 16u, index);
+    mbim_wr32(buf + 20u, status);
+    mbim_wr32(buf + 24u, 16u);
+    mbim_wr32(buf + 28u, plen);
+    if (plen > 0u) memcpy(buf + 32u, pdu, plen);
+    return 16u + aligned;
+}
+
+static uint32_t SnetHandleSmsCommand(SNET_DEVICE_CTX *d, uint32_t cid, uint32_t cmd_type,
+                                     const uint8_t *in_buf, uint32_t in_len,
+                                     uint8_t *info, uint32_t cap, uint32_t *out_len)
+{
+    SOCRATES_SMS_XFER *xf = d ? d->SmsBuf : NULL;
+    *out_len = 0u;
+    if (!xf) return MBIM_STATUS_FAILURE;
+    memset(xf, 0, sizeof(*xf));
+
+    if (cid == MBIM_CID_SMS_CONFIGURATION) {
+        if (cmd_type == MBIM_CMD_QUERY) {
+            xf->Op = SOCRATES_SMS_OP_QUERY_CONFIG;
+            if (!SnetCallModemSms(d, xf)) return MBIM_STATUS_FAILURE;
+            if (xf->Status != SOCRATES_SMS_STATUS_OK) return SnetSmsMapStatus(xf->Status);
+            *out_len = SnetBuildSmsConfig(xf, info, cap);
+            return MBIM_STATUS_SUCCESS;
+        }
+        if (cmd_type == MBIM_CMD_SET) {
+            char smsc[SOCRATES_SMS_MAX_SMSC];
+            uint32_t off, len;
+            if (!in_buf || in_len < 12u) return MBIM_STATUS_INVALID_PARAMETERS;
+            if (mbim_rd32(in_buf) != SOCRATES_SMS_FORMAT_PDU) return MBIM_STATUS_INVALID_PARAMETERS;
+            off = mbim_rd32(in_buf + 4u);
+            len = mbim_rd32(in_buf + 8u);
+            smsc[0] = '\0';
+            if (len != 0u) {
+                uint32_t chars = len / 2u;
+                if ((len & 1u) || off > in_len || len > in_len - off ||
+                    chars >= sizeof(smsc)) {
+                    return MBIM_STATUS_INVALID_PARAMETERS;
+                }
+                for (uint32_t i = 0u; i < chars; ++i) {
+                    uint16_t ch = mbim_rd16(in_buf + off + i * 2u);
+                    if (ch == 0u) {
+                        chars = i;
+                        break;
+                    }
+                    if (ch < 32u || ch > 126u) return MBIM_STATUS_INVALID_PARAMETERS;
+                    smsc[i] = (char)ch;
+                }
+                smsc[chars] = '\0';
+            }
+            xf->Op = SOCRATES_SMS_OP_SET_CONFIG;
+            xf->Format = SOCRATES_SMS_FORMAT_PDU;
+            memcpy(xf->Smsc, smsc, sizeof(xf->Smsc));
+            if (!SnetCallModemSms(d, xf)) return MBIM_STATUS_FAILURE;
+            if (xf->Status != SOCRATES_SMS_STATUS_OK) return SnetSmsMapStatus(xf->Status);
+            *out_len = SnetBuildSmsConfig(xf, info, cap);
+            return MBIM_STATUS_SUCCESS;
+        }
+        return MBIM_STATUS_INVALID_DEVICE_SERVICE_OPERATION;
+    }
+
+    if (cid == MBIM_CID_SMS_READ) {
+        uint32_t fmt, flag, idx;
+        if (cmd_type != MBIM_CMD_QUERY) return MBIM_STATUS_INVALID_DEVICE_SERVICE_OPERATION;
+        if (!in_buf || in_len < 12u) return MBIM_STATUS_INVALID_PARAMETERS;
+        fmt = mbim_rd32(in_buf);
+        flag = mbim_rd32(in_buf + 4u);
+        idx = mbim_rd32(in_buf + 8u);
+        if (fmt != SOCRATES_SMS_FORMAT_PDU || flag > SOCRATES_SMS_FLAG_DRAFT ||
+            (flag == SOCRATES_SMS_FLAG_INDEX && idx == 0u)) {
+            return MBIM_STATUS_INVALID_PARAMETERS;
+        }
+        xf->Op = SOCRATES_SMS_OP_READ;
+        xf->Format = fmt;
+        xf->Flag = flag;
+        xf->Index = idx;
+        if (!SnetCallModemSms(d, xf)) return MBIM_STATUS_FAILURE;
+        if (xf->Status != SOCRATES_SMS_STATUS_OK) return SnetSmsMapStatus(xf->Status);
+        *out_len = SnetBuildSmsReadInfo(xf, info, cap);
+        return MBIM_STATUS_SUCCESS;
+    }
+
+    if (cid == MBIM_CID_SMS_SEND) {
+        uint32_t fmt, pdu_off, pdu_len;
+        if (cmd_type != MBIM_CMD_SET) return MBIM_STATUS_INVALID_DEVICE_SERVICE_OPERATION;
+        if (!in_buf || in_len < 12u) return MBIM_STATUS_INVALID_PARAMETERS;
+        fmt = mbim_rd32(in_buf);
+        pdu_off = mbim_rd32(in_buf + 4u);
+        pdu_len = mbim_rd32(in_buf + 8u);
+        if (fmt != SOCRATES_SMS_FORMAT_PDU || pdu_off < 8u || pdu_len == 0u ||
+            pdu_len > SOCRATES_SMS_MAX_PDU || 4u + pdu_off > in_len ||
+            pdu_len > in_len - (4u + pdu_off)) {
+            return MBIM_STATUS_INVALID_PARAMETERS;
+        }
+        xf->Op = SOCRATES_SMS_OP_SEND;
+        xf->Format = fmt;
+        xf->PduLen = pdu_len;
+        memcpy(xf->Pdu, in_buf + 4u + pdu_off, pdu_len);
+        if (!SnetCallModemSms(d, xf)) return MBIM_STATUS_FAILURE;
+        if (xf->Status != SOCRATES_SMS_STATUS_OK) return SnetSmsMapStatus(xf->Status);
+        mbim_wr32(info, xf->MessageReference);
+        *out_len = 4u;
+        return MBIM_STATUS_SUCCESS;
+    }
+
+    if (cid == MBIM_CID_SMS_DELETE) {
+        uint32_t flag, idx;
+        if (cmd_type != MBIM_CMD_SET) return MBIM_STATUS_INVALID_DEVICE_SERVICE_OPERATION;
+        if (!in_buf || in_len < 8u) return MBIM_STATUS_INVALID_PARAMETERS;
+        flag = mbim_rd32(in_buf);
+        idx = mbim_rd32(in_buf + 4u);
+        if (flag > SOCRATES_SMS_FLAG_DRAFT ||
+            (flag == SOCRATES_SMS_FLAG_INDEX && idx == 0u)) {
+            return MBIM_STATUS_INVALID_PARAMETERS;
+        }
+        xf->Op = SOCRATES_SMS_OP_DELETE;
+        xf->Flag = flag;
+        xf->Index = idx;
+        if (!SnetCallModemSms(d, xf)) return MBIM_STATUS_FAILURE;
+        return xf->Status == SOCRATES_SMS_STATUS_OK ? MBIM_STATUS_SUCCESS : SnetSmsMapStatus(xf->Status);
+    }
+
+    if (cid == MBIM_CID_SMS_MESSAGE_STORE_STATUS) {
+        if (cmd_type != MBIM_CMD_QUERY) return MBIM_STATUS_INVALID_DEVICE_SERVICE_OPERATION;
+        xf->Op = SOCRATES_SMS_OP_STORE_STATUS;
+        if (!SnetCallModemSms(d, xf)) return MBIM_STATUS_FAILURE;
+        if (xf->Status != SOCRATES_SMS_STATUS_OK) return SnetSmsMapStatus(xf->Status);
+        mbim_wr32(info, xf->StoreFlag);
+        mbim_wr32(info + 4u, xf->Index);
+        *out_len = 8u;
+        return MBIM_STATUS_SUCCESS;
+    }
+
+    return MBIM_STATUS_NO_DEVICE_SUPPORT;
+}
+
+static VOID SnetPollSmsEvents(SNET_DEVICE_CTX *d)
+{
+    SOCRATES_SMS_XFER *xf = d ? d->SmsBuf : NULL;
+    if (!xf) return;
+    memset(xf, 0, sizeof(*xf));
+    xf->Op = SOCRATES_SMS_OP_POLL_EVENTS;
+    if (!SnetCallModemSms(d, xf)) return;
+    if (xf->Status != SOCRATES_SMS_STATUS_OK) return;
+    uint32_t n = xf->EventCount;
+    if (n > SOCRATES_SMS_MAX_EVENTS) n = SOCRATES_SMS_MAX_EVENTS;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const SOCRATES_SMS_EVENT *e = &xf->Events[i];
+        if (e->Kind == SOCRATES_SMS_EVT_READ) {
+            uint8_t info[512];
+            uint32_t ilen = SnetBuildSmsReadSingle(e->Index, e->Status, e->Pdu, e->PduLen,
+                                                   info, sizeof(info));
+            if (ilen) {
+                SnetSendUnsolicited(d, kUuidSms, MBIM_CID_SMS_READ, info, ilen);
+                SnetLogStr(d, "[MBIM SMS] MT read idx="); SnetLogU32(d, e->Index);
+                SnetLogStr(d, " len="); SnetLogU32(d, e->PduLen); SnetLogStr(d, "\r\n");
+            }
+        } else if (e->Kind == SOCRATES_SMS_EVT_STORE) {
+            uint8_t info[8];
+            mbim_wr32(info, e->Status);
+            mbim_wr32(info + 4u, e->Index);
+            SnetSendUnsolicited(d, kUuidSms, MBIM_CID_SMS_MESSAGE_STORE_STATUS, info, 8u);
+        }
+    }
+    if (n > 0u) SnetLogFlush(d);
 }
 
 static VOID SnetHandleMbimMessage(SNET_DEVICE_CTX *d, const uint8_t *msg, uint32_t msg_len)
@@ -1138,6 +1429,12 @@ static VOID SnetHandleMbimMessage(SNET_DEVICE_CTX *d, const uint8_t *msg, uint32
             status = MBIM_STATUS_NO_DEVICE_SUPPORT;
             break;
         }
+    } else if (memcmp(uuid, kUuidSms, 16u) == 0) {
+        SnetLogStr(d, "[MBIM SMS] cid="); SnetLogU32(d, cid);
+        SnetLogStr(d, " type="); SnetLogU32(d, cmd_type); SnetLogStr(d, "\r\n");
+        status = SnetHandleSmsCommand(d, cid, cmd_type, in_buf, in_len, info, sizeof(info), &out_len);
+        SnetLogStr(d, "[MBIM SMS] result="); SnetLogU32(d, status);
+        SnetLogStr(d, " outlen="); SnetLogU32(d, out_len); SnetLogStr(d, "\r\n");
     } else {
         status = MBIM_STATUS_NO_DEVICE_SUPPORT;
     }
@@ -1171,6 +1468,7 @@ static VOID SnetWorkerRoutine(PVOID ctx)
 
         /* 2. Push unsolicited MBIM indications on modem/SIM/NAS/5G state changes */
         if (InterlockedCompareExchange(&d->MbimOpen, 0, 0)) {
+            SnetPollSmsEvents(d);
             SOCRATES_WWAN_STATE st;
             if (SnetCallModemCtrl(d, SOCRATES_WWAN_CMD_QUERY_STATE, &st)) {
                 uint8_t info[512];
@@ -1678,6 +1976,7 @@ static VOID SnetDeviceCleanup(WDFOBJECT Obj)
     if (d->RxRing) { ExFreePoolWithTag(d->RxRing, TAG_SNET); d->RxRing = NULL; }
     if (d->CmdQ)   { ExFreePoolWithTag(d->CmdQ, TAG_SNET); d->CmdQ = NULL; }
     if (d->RspQ)   { ExFreePoolWithTag(d->RspQ, TAG_SNET); d->RspQ = NULL; }
+    if (d->SmsBuf) { ExFreePoolWithTag(d->SmsBuf, TAG_SNET); d->SmsBuf = NULL; }
     if (d->LogBuf) { ExFreePoolWithTag(d->LogBuf, TAG_SNET); d->LogBuf = NULL; }
 }
 
@@ -1715,8 +2014,9 @@ static NTSTATUS SnetDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     d->RxRing = (SNET_RX_PKT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, SNET_RX_RING_CAP * sizeof(SNET_RX_PKT), TAG_SNET);
     d->CmdQ   = (SNET_MBIM_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, SNET_CMD_Q_CAP * sizeof(SNET_MBIM_SLOT), TAG_SNET);
     d->RspQ   = (SNET_MBIM_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, SNET_RSP_Q_CAP * sizeof(SNET_MBIM_SLOT), TAG_SNET);
+    d->SmsBuf = (SOCRATES_SMS_XFER *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(SOCRATES_SMS_XFER), TAG_SNET);
     d->LogBuf = (CHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, SNET_LOG_CAP, TAG_SNET);
-    if (!d->RxRing || !d->CmdQ || !d->RspQ || !d->LogBuf) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!d->RxRing || !d->CmdQ || !d->RspQ || !d->SmsBuf || !d->LogBuf) return STATUS_INSUFFICIENT_RESOURCES;
     d->LogBuf[0] = '\0';
 
     MBB_DEVICE_CONFIG mbb_cfg;
@@ -1736,7 +2036,7 @@ static NTSTATUS SnetDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&d->WorkerThread, NULL);
     ZwClose(th);
 
-    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.0.2.0 START ===\r\n");
+    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.1.0.0 SMS START ===\r\n");
     SnetLogFlush(d);
     return STATUS_SUCCESS;
 }

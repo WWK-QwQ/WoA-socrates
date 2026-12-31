@@ -132,6 +132,33 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
 #define MAX_TFTP_FILE_BYTES  65536u
 #define MAX_QRTR_SVCS        64u
 
+/* QMI WMS (service 0x05) SMS protocol (IDs/TLV layout match the SM7325 reference;
+ * see the open-source spacewar-modem MBIM↔QMI SMS mapper). */
+#define WMS_SVC_ID               5u
+#define WMS_MSG_SET_EVENT_REPORT 0x0001u
+#define WMS_MSG_RAW_SEND         0x0020u
+#define WMS_MSG_RAW_READ         0x0022u
+#define WMS_MSG_DELETE           0x0024u
+#define WMS_MSG_LIST_MESSAGES    0x0031u
+#define WMS_MSG_SET_ROUTES       0x0032u
+#define WMS_MSG_GET_SMSC         0x0034u
+#define WMS_MSG_SET_SMSC         0x0035u
+#define WMS_MSG_GET_STORE_MAX    0x0036u
+#define WMS_MSG_SEND_ACK         0x0037u
+#define WMS_MSG_SET_PRIMARY      0x0045u
+#define WMS_MSG_BIND_SUB         0x004Cu
+#define WMS_STORAGE_UIM          0u
+#define WMS_STORAGE_NV           1u
+#define WMS_STORAGE_NONE         0xFFu
+#define WMS_MODE_GW              1u
+#define WMS_FORMAT_GW_PP         6u
+#define WMS_TAG_MT_READ          0u
+#define WMS_TAG_MT_NOT_READ      1u
+#define WMS_TAG_MO_SENT          2u
+#define WMS_TAG_MO_NOT_SENT      3u
+#define MODEM_WMS_IND_MAX        8u
+#define MODEM_WMS_IND_BYTES      512u
+
 /* ============================================================================
  * Minimal ring log -> C:\Users\Public\socrates_modem_drv.log
  * ========================================================================== */
@@ -309,6 +336,20 @@ typedef struct _SOCRATES_MODEM_CTX {
     uint32_t wwan_dns1;
     uint32_t wwan_dns2;
     uint32_t wwan_mtu;
+
+    /* SMS / QMI WMS */
+    KMUTEX sms_mutex;
+    KSPIN_LOCK wms_ind_lock;
+    uint32_t wms_node;
+    uint32_t wms_port;
+    uint32_t sms_storage;   /* WMS_STORAGE_UIM / WMS_STORAGE_NV */
+    int      sms_inited;
+    int      sms_init_fail_logged;
+    uint32_t wms_ind_head;
+    uint32_t wms_ind_tail;
+    uint32_t wms_ind_count;
+    uint32_t wms_ind_len[MODEM_WMS_IND_MAX];
+    uint8_t  wms_ind_data[MODEM_WMS_IND_MAX][MODEM_WMS_IND_BYTES];
 
     /* File log buffer */
     char *log_buf;
@@ -757,6 +798,8 @@ static int poll_mask_ms(const volatile uint8_t *base, uint32_t off,
 #include "socrates_ipa.h"
 
 static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STATE *state);
+static int modem_bridge_sms_fn(void *modem_ctx, SOCRATES_SMS_XFER *xfer);
+static void wms_queue_indication(SOCRATES_MODEM_CTX *c, const uint8_t *data, uint32_t len);
 
 static int modem_bridge_tx_fn(void *modem_ctx, uint8_t mux_id, const uint8_t *ip_pkt, uint32_t ip_len)
 {
@@ -796,6 +839,7 @@ static VOID modem_net_bridge_cb(PVOID CallbackContext, PVOID Argument1, PVOID Ar
         KeReleaseSpinLock(&c->net_bridge_lock, irql);
         msg->tx_fn = modem_bridge_tx_fn;
         msg->ctrl_fn = modem_bridge_ctrl_fn;
+        msg->sms_fn = modem_bridge_sms_fn;
         msg->modem_ctx = c;
         msg->attached = 1u;
         mlog_str(c, "[NET] SocratesNet attached to IPA data bridge\r\n");
@@ -834,6 +878,7 @@ static void modem_net_bridge_init(SOCRATES_MODEM_CTX *c)
     msg.op = SOCRATES_NET_OP_MODEM_UP;
     msg.tx_fn = modem_bridge_tx_fn;
     msg.ctrl_fn = modem_bridge_ctrl_fn;
+    msg.sms_fn = modem_bridge_sms_fn;
     msg.modem_ctx = c;
     ExNotifyCallback(c->net_cb_obj, &msg, NULL);
     if (msg.attached && msg.rx_fn && msg.net_ctx) {
@@ -2227,6 +2272,8 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
                 c->xfer_rx_ready = 1;
                 c->xfer_pending = 0;
                 KeSetEvent(&c->xfer_done_event, IO_NO_INCREMENT, FALSE);
+            } else if (size >= 7u && data[0] == 0x04u && c->wms_port != 0u && src_port == c->wms_port) {
+                wms_queue_indication(c, data, size);
             } else if (size >= 7u) {
                 mlog_str(c, "[QMI-USR] unsolicited ctl="); mlog_hex64(c, data[0]);
                 mlog_str(c, " txn="); mlog_hex64(c, le16(data + 1u));
@@ -2281,6 +2328,16 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
             if (svc == 9u)  c->core_svc_mask |= (1u << 4);
             if (svc == 16u) c->core_svc_mask |= (1u << 5);
             if (svc == 49u) c->core_svc_mask |= (1u << 6);
+            if (svc == WMS_SVC_ID) {
+                if (c->wms_port != pt || c->wms_node != nd) {
+                    c->wms_node = nd;
+                    c->wms_port = pt;
+                    mlog_str(c, "[QRTR] WMS service found node/port=");
+                    mlog_u32(c, nd); mlog_str(c, "/"); mlog_u32(c, pt);
+                    mlog_str(c, "\r\n");
+                    mlog_flush(c);
+                }
+            }
         }
     }
 }
@@ -2921,6 +2978,13 @@ restart_mpss:;
         c->svc_count = 0; c->core_svc_mask = 0;
         c->dms_node = 0; c->dms_port = 0; c->nas_node = 0; c->nas_port = 0;
         c->uim_node = 0; c->uim_port = 0; c->usim_prov_sent = 0; c->online_sent = 0;
+        c->wms_node = 0; c->wms_port = 0; c->sms_inited = 0; c->sms_init_fail_logged = 0;
+        {
+            KIRQL wms_irql;
+            KeAcquireSpinLock(&c->wms_ind_lock, &wms_irql);
+            c->wms_ind_head = c->wms_ind_tail = c->wms_ind_count = 0;
+            KeReleaseSpinLock(&c->wms_ind_lock, wms_irql);
+        }
         c->wwan_dpm_opened = 0; c->wwan_data_connected = 0; c->wwan_pkt_handle = 0;
         c->wwan_ipv4 = 0; c->wwan_gw = 0; c->wwan_mask = 0;
         KIRQL irql;
@@ -3820,6 +3884,645 @@ static void modem_wwan_disconnect_locked(SOCRATES_MODEM_CTX *c)
     c->wwan_dns2 = 0u;
 }
 
+/* ============================================================================
+ * SMS over QMI WMS (service 0x05)
+ * ========================================================================== */
+static void wms_queue_indication(SOCRATES_MODEM_CTX *c, const uint8_t *data, uint32_t len)
+{
+    if (!c || !data || len < 7u || len > MODEM_WMS_IND_BYTES) return;
+    KIRQL irql;
+    KeAcquireSpinLock(&c->wms_ind_lock, &irql);
+    if (c->wms_ind_count >= MODEM_WMS_IND_MAX) {
+        c->wms_ind_head = (c->wms_ind_head + 1u) % MODEM_WMS_IND_MAX;
+        c->wms_ind_count--;
+    }
+    uint32_t idx = c->wms_ind_tail;
+    memcpy(c->wms_ind_data[idx], data, len);
+    c->wms_ind_len[idx] = len;
+    c->wms_ind_tail = (idx + 1u) % MODEM_WMS_IND_MAX;
+    c->wms_ind_count++;
+    KeReleaseSpinLock(&c->wms_ind_lock, irql);
+}
+
+static uint32_t wms_pop_indication(SOCRATES_MODEM_CTX *c, uint8_t *out, uint32_t cap)
+{
+    uint32_t len = 0u;
+    KIRQL irql;
+    if (!c || !out) return 0u;
+    KeAcquireSpinLock(&c->wms_ind_lock, &irql);
+    if (c->wms_ind_count != 0u) {
+        uint32_t idx = c->wms_ind_head;
+        len = c->wms_ind_len[idx];
+        if (len <= cap) memcpy(out, c->wms_ind_data[idx], len);
+        else len = 0u;
+        c->wms_ind_head = (idx + 1u) % MODEM_WMS_IND_MAX;
+        c->wms_ind_count--;
+    }
+    KeReleaseSpinLock(&c->wms_ind_lock, irql);
+    return len;
+}
+
+static uint32_t wms_tag_to_mbim(uint8_t tag)
+{
+    switch (tag) {
+    case WMS_TAG_MT_READ:     return SOCRATES_SMS_MSG_OLD;
+    case WMS_TAG_MT_NOT_READ: return SOCRATES_SMS_MSG_NEW;
+    case WMS_TAG_MO_SENT:     return SOCRATES_SMS_MSG_SENT;
+    case WMS_TAG_MO_NOT_SENT: return SOCRATES_SMS_MSG_DRAFT;
+    default:                  return SOCRATES_SMS_MSG_OLD;
+    }
+}
+
+static int wms_flag_to_tag(uint32_t flag, uint8_t *tag)
+{
+    switch (flag) {
+    case SOCRATES_SMS_FLAG_NEW:   *tag = WMS_TAG_MT_NOT_READ; return 1;
+    case SOCRATES_SMS_FLAG_OLD:   *tag = WMS_TAG_MT_READ;     return 1;
+    case SOCRATES_SMS_FLAG_SENT:  *tag = WMS_TAG_MO_SENT;     return 1;
+    case SOCRATES_SMS_FLAG_DRAFT: *tag = WMS_TAG_MO_NOT_SENT; return 1;
+    default: return 0;
+    }
+}
+
+static int wms_ready_to_init(SOCRATES_MODEM_CTX *c)
+{
+    if (!c || c->wms_port == 0u || !c->wwan_radio_sw_on) return 0;
+    /* The modem's periodic DMS/UIM status poll must have reached ONLINE/USIM-ready. */
+    if (c->status.dms_op_mode != 0u || c->status.uim_app_state != 7u) return 0;
+    return 1;
+}
+
+static int wms_get_store_max_size(SOCRATES_MODEM_CTX *c, uint32_t storage,
+                                  uint32_t *max_out, uint32_t *free_out, int *has_free,
+                                  uint8_t *rx)
+{
+    uint8_t tlvs[32];
+    uint8_t st = (uint8_t)storage, mode = WMS_MODE_GW;
+    uint32_t tlen = 0u, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    *max_out = 0u;
+    *free_out = 0u;
+    if (has_free) *has_free = 0;
+    tlen = wwan_tlv_add(tlvs, tlen, 0x01u, &st, 1u);
+    int ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_GET_STORE_MAX, tlvs, tlen, rx, &rlen,
+                                 3000u, &qr, &qe);
+    if (!ok || qr != 0u || qe != 0u) {
+        /* Some Qualcomm WMS variants also take the optional mode TLV 0x10. */
+        tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &mode, 1u);
+        ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_GET_STORE_MAX, tlvs, tlen, rx, &rlen,
+                                 3000u, &qr, &qe);
+        if (!ok || qr != 0u || qe != 0u) return 0;
+    }
+    uint16_t l = 0u;
+    const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x01u, &l);
+    if (!p || l < 4u) return 0;
+    *max_out = le32(p);
+    if (has_free) {
+        p = radio_qmi_find_tlv(rx, rlen, 0x10u, &l);
+        if (p && l >= 4u) {
+            *free_out = le32(p);
+            *has_free = 1;
+        }
+    }
+    return 1;
+}
+
+static int wms_get_smsc(SOCRATES_MODEM_CTX *c, char *out, uint32_t cap, uint8_t *rx)
+{
+    uint8_t tlvs[16];
+    uint8_t zero = 0u;
+    uint32_t tlen = 0u, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    if (!out || cap < 2u) return 0;
+    out[0] = '\0';
+    int ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_GET_SMSC, NULL, 0u, rx, &rlen,
+                                 3000u, &qr, &qe);
+    if (!ok || qr != 0u || qe != 0u) {
+        /* Newer WMS variants accept an SMSC index TLV 0x10 (0 = first SMSC). */
+        tlen = wwan_tlv_add(tlvs, 0u, 0x10u, &zero, 1u);
+        if (!modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_GET_SMSC, tlvs, tlen, rx, &rlen,
+                                 3000u, &qr, &qe) || qr != 0u || qe != 0u) {
+            return 0;
+        }
+    }
+    uint16_t l = 0u;
+    const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x01u, &l);
+    if (!p || l < 4u) return 0;
+    int intl = (p[0] == '1' && p[1] == '4' && p[2] == '5');
+    uint32_t dlen = p[3];
+    if (dlen > (uint32_t)l - 4u) return 0;
+    uint32_t pos = 0u;
+    if (intl && dlen > 0u && p[4] != (uint8_t)'+' && pos + 1u < cap) out[pos++] = '+';
+    uint32_t n = dlen;
+    if (n > cap - pos - 1u) n = cap - pos - 1u;
+    if (n > 0u) memcpy(out + pos, p + 4u, n);
+    out[pos + n] = '\0';
+    return 1;
+}
+
+static void wms_send_ack(SOCRATES_MODEM_CTX *c, uint32_t wms_txn, uint8_t fmt, uint8_t *rx)
+{
+    uint8_t tlvs[32];
+    uint8_t ack[6];
+    uint32_t tlen, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    put32(ack, wms_txn);
+    ack[4] = 1u; /* 3GPP protocol */
+    ack[5] = (fmt == WMS_FORMAT_GW_PP) ? 1u : 0u;
+    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, ack, 6u);
+    (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SEND_ACK, tlvs, tlen, rx, &rlen,
+                              2000u, &qr, &qe);
+}
+
+static int wms_raw_read(SOCRATES_MODEM_CTX *c, uint8_t storage, uint32_t msg_idx,
+                        uint8_t *tag_out, uint8_t *pdu_out, uint32_t *pdu_len_out, uint8_t *rx)
+{
+    uint8_t tlvs[32];
+    uint8_t id[5];
+    uint8_t mode = WMS_MODE_GW;
+    uint32_t tlen, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    id[0] = storage;
+    put32(id + 1u, msg_idx);
+    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, id, 5u);
+    tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &mode, 1u);
+    if (!modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_RAW_READ, tlvs, tlen, rx, &rlen,
+                             5000u, &qr, &qe) || qr != 0u || qe != 0u) {
+        return 0;
+    }
+    uint16_t l = 0u;
+    const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x01u, &l);
+    if (!p || l < 4u) return 0;
+    uint8_t tag = p[0], fmt = p[1];
+    uint32_t raw_len = le16(p + 2u);
+    if (fmt != WMS_FORMAT_GW_PP || raw_len == 0u || raw_len > SOCRATES_SMS_MAX_PDU ||
+        raw_len > (uint32_t)l - 4u) {
+        return 0;
+    }
+    if (tag_out) *tag_out = tag;
+    if (pdu_out) memcpy(pdu_out, p + 4u, raw_len);
+    if (pdu_len_out) *pdu_len_out = raw_len;
+    return 1;
+}
+
+static int wms_list_request(SOCRATES_MODEM_CTX *c, uint32_t storage, uint8_t tag, int has_tag,
+                            uint8_t *rx, uint32_t *rlen_out)
+{
+    uint8_t tlvs[32];
+    uint8_t st = (uint8_t)storage, mode = WMS_MODE_GW;
+    uint32_t tlen = 0u, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    tlen = wwan_tlv_add(tlvs, tlen, 0x01u, &st, 1u);
+    if (has_tag) tlen = wwan_tlv_add(tlvs, tlen, 0x11u, &tag, 1u);
+    tlen = wwan_tlv_add(tlvs, tlen, 0x12u, &mode, 1u);
+    if (!modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_LIST_MESSAGES, tlvs, tlen, rx, &rlen,
+                             5000u, &qr, &qe) || qr != 0u || qe != 0u) {
+        return 0;
+    }
+    if (rlen_out) *rlen_out = rlen;
+    return 1;
+}
+
+static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
+{
+    uint8_t tlvs[128];
+    uint8_t zero = 0u, one = 1u;
+    uint32_t tlen, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    int fail_step = 0;
+
+    if (c->sms_inited) return 1;
+    if (!wms_ready_to_init(c)) return 0;
+
+    /* 1. Bind WMS to the primary subscription (best effort). */
+    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &zero, 1u);
+    fail_step = 1;
+    (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_BIND_SUB, tlvs, tlen, rx, &rlen,
+                              2000u, &qr, &qe);
+    /* 2. Claim primary WMS client (best effort). */
+    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &one, 1u);
+    fail_step = 2;
+    (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_PRIMARY, tlvs, tlen, rx, &rlen,
+                              2000u, &qr, &qe);
+
+    /* 3. Pick UIM SMS storage, falling back to NV. */
+    fail_step = 3;
+    {
+        uint32_t max_uim = 0u, free_uim = 0u;
+        int has_free_uim = 0;
+        uint32_t max_nv = 0u, free_nv = 0u;
+        int has_free_nv = 0;
+        if (wms_get_store_max_size(c, WMS_STORAGE_UIM, &max_uim, &free_uim, &has_free_uim, rx) &&
+            max_uim > 0u) {
+            c->sms_storage = WMS_STORAGE_UIM;
+        } else if (wms_get_store_max_size(c, WMS_STORAGE_NV, &max_nv, &free_nv, &has_free_nv, rx) &&
+                   max_nv > 0u) {
+            c->sms_storage = WMS_STORAGE_NV;
+        } else {
+            c->sms_storage = WMS_STORAGE_UIM;
+        }
+    }
+
+    /* 4. Configure MT SMS routes (class 0 transfer-only, classes 1..4 store and notify). */
+    fail_step = 4;
+    {
+        uint8_t routes[22];
+        uint8_t min_route[6];
+        memset(routes, 0, sizeof(routes));
+        put16(routes, 5u);
+        routes[2] = 0u; routes[3] = 0u; routes[4] = WMS_STORAGE_NONE; routes[5] = 2u;
+        routes[6] = 0u; routes[7] = 1u; routes[8] = (uint8_t)c->sms_storage; routes[9] = 1u;
+        routes[10] = 0u; routes[11] = 2u; routes[12] = WMS_STORAGE_UIM; routes[13] = 1u;
+        routes[14] = 0u; routes[15] = 3u; routes[16] = (uint8_t)c->sms_storage; routes[17] = 1u;
+        routes[18] = 0u; routes[19] = 4u; routes[20] = (uint8_t)c->sms_storage; routes[21] = 1u;
+        tlen = wwan_tlv_add(tlvs, 0u, 0x01u, routes, 22u);
+        tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &one, 1u);
+        (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_ROUTES, tlvs, tlen, rx, &rlen,
+                                  3000u, &qr, &qe);
+        if (qr != 0u || qe != 0u) {
+            min_route[0] = 1u; min_route[1] = 0u;
+            min_route[2] = 0u; min_route[3] = 4u;
+            min_route[4] = (uint8_t)c->sms_storage; min_route[5] = 1u;
+            tlen = wwan_tlv_add(tlvs, 0u, 0x01u, min_route, 6u);
+            tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &one, 1u);
+            (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_ROUTES, tlvs, tlen, rx, &rlen,
+                                      3000u, &qr, &qe);
+        }
+    }
+
+    /* 5. Enable MT SMS event reporting indications (WMS_EVENT_REPORT_IND 0x0001). */
+    fail_step = 5;
+    tlen = wwan_tlv_add(tlvs, 0u, 0x10u, &one, 1u);
+    int ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_EVENT_REPORT, tlvs, tlen, rx, &rlen,
+                                 3000u, &qr, &qe);
+    if (!ok || qr != 0u || qe != 0u) {
+        /* Fallback for vendor WMS builds that expect the extended event TLVs. */
+        tlen = 0u;
+        tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &one, 1u);
+        tlen = wwan_tlv_add(tlvs, tlen, 0x11u, &one, 1u);
+        tlen = wwan_tlv_add(tlvs, tlen, 0x12u, &one, 1u);
+        tlen = wwan_tlv_add(tlvs, tlen, 0x13u, &one, 1u);
+        ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_EVENT_REPORT, tlvs, tlen, rx, &rlen,
+                                 3000u, &qr, &qe);
+    }
+    if (!ok || qr != 0u || qe != 0u) {
+        if (!c->sms_init_fail_logged) {
+            c->sms_init_fail_logged = 1;
+            mlog_str(c, "[SMS] WMS init failed step="); mlog_u32(c, (uint32_t)fail_step);
+            mlog_str(c, " qr="); mlog_u32(c, qr); mlog_str(c, " qe="); mlog_u32(c, qe);
+            mlog_str(c, "\r\n");
+            mlog_flush(c);
+        }
+        return 0;
+    }
+
+    c->sms_inited = 1;
+    mlog_str(c, "[SMS] WMS ready storage=");
+    mlog_str(c, c->sms_storage == WMS_STORAGE_NV ? "NV" : "UIM");
+    mlog_str(c, "\r\n");
+    mlog_flush(c);
+    return 1;
+}
+
+static void wms_fill_config_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
+{
+    uint32_t max_msgs = 0u, free_msgs = 0u;
+    int has_free = 0;
+    int ready = wms_ready_to_init(c);
+    int inited = c->sms_inited;
+
+    x->StorageState = 0u;
+    x->MaxMessageCount = 0u;
+    x->Smsc[0] = '\0';
+    if (!inited && ready) inited = wms_ensure_init_locked(c, rx);
+    if (inited) {
+        (void)wms_get_store_max_size(c, c->sms_storage, &max_msgs, &free_msgs, &has_free, rx);
+        (void)wms_get_smsc(c, x->Smsc, (uint32_t)sizeof(x->Smsc), rx);
+        x->MaxMessageCount = max_msgs;
+        x->StorageState = (c->status.uim_app_state == 7u && c->status.dms_op_mode == 0u) ? 1u : 0u;
+    }
+    x->Status = SOCRATES_SMS_STATUS_OK;
+}
+
+static void wms_set_config_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
+{
+    if (x->Format != SOCRATES_SMS_FORMAT_PDU) {
+        x->Status = SOCRATES_SMS_STATUS_INVALID;
+        return;
+    }
+    if (x->Smsc[0] != '\0') {
+        if (!wms_ensure_init_locked(c, rx)) {
+            x->Status = SOCRATES_SMS_STATUS_NOTREADY;
+            return;
+        }
+        char digits[SOCRATES_SMS_MAX_SMSC];
+        const char *d = x->Smsc;
+        const char *type = "129";
+        uint32_t n = 0u;
+        if (d[0] == '+') {
+            d++;
+            type = "145";
+        }
+        while (d[n] && n + 1u < sizeof(digits)) {
+            digits[n] = d[n];
+            n++;
+        }
+        digits[n] = '\0';
+        if (n == 0u) {
+            x->Status = SOCRATES_SMS_STATUS_INVALID;
+            return;
+        }
+        uint8_t tlvs[128];
+        uint32_t tlen, rlen = 0u;
+        uint16_t qr = 0xffffu, qe = 0xffffu;
+        tlen = wwan_tlv_add(tlvs, 0u, 0x01u, digits, (uint16_t)n);
+        tlen = wwan_tlv_add(tlvs, tlen, 0x10u, type, 3u);
+        if (!modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_SMSC, tlvs, tlen, rx, &rlen,
+                                 3000u, &qr, &qe) || qr != 0u || qe != 0u) {
+            x->Status = SOCRATES_SMS_STATUS_FAIL;
+            return;
+        }
+    }
+    wms_fill_config_locked(c, x, rx);
+}
+
+static void wms_read_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
+{
+    uint8_t tag = 0u;
+    int has_tag = 0;
+    uint32_t rlen = 0u;
+    uint32_t idxs[SOCRATES_SMS_MAX_RECORDS];
+    uint32_t nidx = 0u;
+
+    x->Count = 0u;
+    if (x->Format != SOCRATES_SMS_FORMAT_PDU || x->Flag > SOCRATES_SMS_FLAG_DRAFT ||
+        (x->Flag == SOCRATES_SMS_FLAG_INDEX && x->Index == 0u)) {
+        x->Status = SOCRATES_SMS_STATUS_INVALID;
+        return;
+    }
+    if (!wms_ensure_init_locked(c, rx)) {
+        x->Status = SOCRATES_SMS_STATUS_NOTREADY;
+        return;
+    }
+    if (x->Flag == SOCRATES_SMS_FLAG_INDEX) {
+        uint8_t pdu[SOCRATES_SMS_MAX_PDU];
+        uint32_t plen = 0u;
+        if (!wms_raw_read(c, (uint8_t)c->sms_storage, x->Index - 1u, &tag, pdu, &plen, rx)) {
+            x->Status = SOCRATES_SMS_STATUS_READFAIL;
+            return;
+        }
+        x->Records[0].Index = x->Index;
+        x->Records[0].Status = wms_tag_to_mbim(tag);
+        x->Records[0].PduLen = plen;
+        memcpy(x->Records[0].Pdu, pdu, plen);
+        x->Count = 1u;
+        x->Status = SOCRATES_SMS_STATUS_OK;
+        return;
+    }
+
+    has_tag = wms_flag_to_tag(x->Flag, &tag);
+    if (!wms_list_request(c, c->sms_storage, tag, has_tag, rx, &rlen)) {
+        x->Status = SOCRATES_SMS_STATUS_READFAIL;
+        return;
+    }
+    {
+        uint16_t ll = 0u;
+        const uint8_t *lp = radio_qmi_find_tlv(rx, rlen, 0x01u, &ll);
+        if (lp && ll >= 4u) {
+            uint32_t count = le32(lp);
+            uint32_t max_entries = ((uint32_t)ll - 4u) / 5u;
+            if (count > max_entries) count = max_entries;
+            for (uint32_t i = 0u; i < count && nidx < SOCRATES_SMS_MAX_RECORDS; ++i) {
+                uint32_t idx = le32(lp + 4u + i * 5u);
+                if (idx == 0xFFFFFFFFu) continue;
+                idxs[nidx++] = idx;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < nidx; ++i) {
+        uint8_t pdu[SOCRATES_SMS_MAX_PDU];
+        uint32_t plen = 0u;
+        if (!wms_raw_read(c, (uint8_t)c->sms_storage, idxs[i], &tag, pdu, &plen, rx)) continue;
+        SOCRATES_SMS_RECORD *r = &x->Records[x->Count];
+        r->Index = idxs[i] + 1u;
+        r->Status = wms_tag_to_mbim(tag);
+        r->PduLen = plen;
+        memcpy(r->Pdu, pdu, plen);
+        x->Count++;
+    }
+    x->Status = SOCRATES_SMS_STATUS_OK;
+    mlog_str(c, "[SMS] read flag="); mlog_u32(c, x->Flag);
+    mlog_str(c, " count="); mlog_u32(c, x->Count);
+    mlog_str(c, "\r\n"); mlog_flush(c);
+}
+
+static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
+{
+    uint8_t tlvs[384];
+    uint8_t raw[3u + SOCRATES_SMS_MAX_PDU];
+    uint32_t tlen, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+
+    x->MessageReference = 0u;
+    if (x->Format != SOCRATES_SMS_FORMAT_PDU || x->PduLen == 0u ||
+        x->PduLen > SOCRATES_SMS_MAX_PDU) {
+        x->Status = SOCRATES_SMS_STATUS_INVALID;
+        return;
+    }
+    if (!wms_ensure_init_locked(c, rx)) {
+        x->Status = SOCRATES_SMS_STATUS_NOTREADY;
+        return;
+    }
+    raw[0] = WMS_FORMAT_GW_PP;
+    put16(raw + 1u, x->PduLen);
+    memcpy(raw + 3u, x->Pdu, x->PduLen);
+    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, raw, (uint16_t)(3u + x->PduLen));
+    if (!modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_RAW_SEND, tlvs, tlen, rx, &rlen,
+                             10000u, &qr, &qe) || qr != 0u || qe != 0u) {
+        x->Status = SOCRATES_SMS_STATUS_FAIL;
+        mlog_str(c, "[SMS] send failed qr="); mlog_u32(c, qr);
+        mlog_str(c, " qe="); mlog_u32(c, qe); mlog_str(c, "\r\n"); mlog_flush(c);
+        return;
+    }
+    uint16_t l = 0u;
+    const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x01u, &l);
+    if (!p || l < 2u) {
+        x->Status = SOCRATES_SMS_STATUS_FAIL;
+        return;
+    }
+    x->MessageReference = le16(p);
+    x->Status = SOCRATES_SMS_STATUS_OK;
+    mlog_str(c, "[SMS] raw send ok len="); mlog_u32(c, x->PduLen);
+    mlog_str(c, " ref="); mlog_u32(c, x->MessageReference); mlog_str(c, "\r\n"); mlog_flush(c);
+}
+
+static void wms_delete_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
+{
+    uint8_t tlvs[64];
+    uint8_t st = (uint8_t)c->sms_storage;
+    uint8_t mode = WMS_MODE_GW;
+    uint32_t tlen = 0u, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+
+    if (x->Flag > SOCRATES_SMS_FLAG_DRAFT ||
+        (x->Flag == SOCRATES_SMS_FLAG_INDEX && x->Index == 0u)) {
+        x->Status = SOCRATES_SMS_STATUS_INVALID;
+        return;
+    }
+    if (!wms_ensure_init_locked(c, rx)) {
+        x->Status = SOCRATES_SMS_STATUS_NOTREADY;
+        return;
+    }
+    tlen = wwan_tlv_add(tlvs, tlen, 0x01u, &st, 1u);
+    if (x->Flag == SOCRATES_SMS_FLAG_INDEX) {
+        uint8_t b[4];
+        put32(b, x->Index - 1u);
+        tlen = wwan_tlv_add(tlvs, tlen, 0x10u, b, 4u);
+    } else {
+        uint8_t tag = 0u;
+        if (wms_flag_to_tag(x->Flag, &tag)) tlen = wwan_tlv_add(tlvs, tlen, 0x11u, &tag, 1u);
+    }
+    tlen = wwan_tlv_add(tlvs, tlen, 0x12u, &mode, 1u);
+    if (!modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_DELETE, tlvs, tlen, rx, &rlen,
+                             3000u, &qr, &qe) || qr != 0u || qe != 0u) {
+        x->Status = SOCRATES_SMS_STATUS_FAIL;
+        return;
+    }
+    x->Status = SOCRATES_SMS_STATUS_OK;
+}
+
+static void wms_store_status_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
+{
+    uint32_t max_msgs = 0u, free_msgs = 0u, rlen = 0u;
+    int has_free = 0;
+    uint8_t tag = WMS_TAG_MT_NOT_READ;
+
+    x->StoreFlag = 0u;
+    x->Index = 0u;
+    if (!wms_ensure_init_locked(c, rx)) {
+        x->Status = SOCRATES_SMS_STATUS_OK;
+        return;
+    }
+    if (wms_get_store_max_size(c, c->sms_storage, &max_msgs, &free_msgs, &has_free, rx) &&
+        has_free && max_msgs > 0u && free_msgs == 0u) {
+        x->StoreFlag |= SOCRATES_SMS_STORE_FULL;
+    }
+    if (wms_list_request(c, c->sms_storage, tag, 1, rx, &rlen)) {
+        uint16_t ll = 0u;
+        const uint8_t *lp = radio_qmi_find_tlv(rx, rlen, 0x01u, &ll);
+        if (lp && ll >= 4u) {
+            uint32_t count = le32(lp);
+            uint32_t max_entries = ((uint32_t)ll - 4u) / 5u;
+            if (count > max_entries) count = max_entries;
+            int found = 0;
+            uint32_t best = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                uint32_t idx = le32(lp + 4u + i * 5u);
+                if (idx == 0xFFFFFFFFu) continue;
+                if (!found || idx > best) {
+                    best = idx;
+                    found = 1;
+                }
+            }
+            if (found) {
+                x->StoreFlag |= SOCRATES_SMS_STORE_NEW;
+                x->Index = best + 1u;
+            }
+        }
+    }
+    x->Status = SOCRATES_SMS_STATUS_OK;
+}
+
+static void wms_poll_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
+{
+    x->EventCount = 0u;
+    if (!wms_ensure_init_locked(c, rx)) {
+        x->Status = SOCRATES_SMS_STATUS_OK;
+        return;
+    }
+    for (uint32_t n = 0u; n < 4u; ++n) {
+        uint8_t ind[MODEM_WMS_IND_BYTES];
+        uint32_t ilen = wms_pop_indication(c, ind, sizeof(ind));
+        radio_qmi_header hdr;
+        if (ilen < 7u) break;
+        if (!radio_qmi_parse_header(ind, ilen, &hdr)) continue;
+        if (hdr.ctl_flags != 0x04u || hdr.msg_id != WMS_MSG_SET_EVENT_REPORT) continue;
+
+        uint16_t l11 = 0u;
+        const uint8_t *t11 = radio_qmi_find_tlv(ind, ilen, 0x11u, &l11);
+        if (t11 && l11 >= 8u) {
+            uint8_t ack_ind = t11[0];
+            uint32_t wms_txn = le32(t11 + 1u);
+            uint8_t fmt = t11[5];
+            uint32_t raw_len = le16(t11 + 6u);
+            if (ack_ind == 0u) wms_send_ack(c, wms_txn, fmt, rx);
+            if (fmt == WMS_FORMAT_GW_PP && raw_len > 0u && raw_len <= SOCRATES_SMS_MAX_PDU &&
+                raw_len <= (uint32_t)l11 - 8u && x->EventCount < SOCRATES_SMS_MAX_EVENTS) {
+                SOCRATES_SMS_EVENT *e = &x->Events[x->EventCount++];
+                e->Kind = SOCRATES_SMS_EVT_READ;
+                e->Index = 0u;
+                e->Status = SOCRATES_SMS_MSG_NEW;
+                e->PduLen = raw_len;
+                memcpy(e->Pdu, t11 + 8u, raw_len);
+            }
+            continue;
+        }
+
+        uint16_t l10 = 0u;
+        const uint8_t *t10 = radio_qmi_find_tlv(ind, ilen, 0x10u, &l10);
+        if (t10 && l10 >= 5u) {
+            uint8_t storage = t10[0];
+            uint32_t mem_idx = le32(t10 + 1u);
+            uint8_t tag = 0u, pdu[SOCRATES_SMS_MAX_PDU];
+            uint32_t plen = 0u;
+            if (mem_idx == 0xFFFFFFFFu) continue;
+            if (wms_raw_read(c, storage, mem_idx, &tag, pdu, &plen, rx) &&
+                x->EventCount + 2u <= SOCRATES_SMS_MAX_EVENTS) {
+                SOCRATES_SMS_EVENT *e = &x->Events[x->EventCount++];
+                e->Kind = SOCRATES_SMS_EVT_READ;
+                e->Index = mem_idx + 1u;
+                e->Status = wms_tag_to_mbim(tag);
+                e->PduLen = plen;
+                memcpy(e->Pdu, pdu, plen);
+                e = &x->Events[x->EventCount++];
+                e->Kind = SOCRATES_SMS_EVT_STORE;
+                e->Index = mem_idx + 1u;
+                e->Status = SOCRATES_SMS_STORE_NEW;
+                e->PduLen = 0u;
+            }
+        }
+    }
+    x->Status = SOCRATES_SMS_STATUS_OK;
+}
+
+static int modem_bridge_sms_fn(void *modem_ctx, SOCRATES_SMS_XFER *x)
+{
+    SOCRATES_MODEM_CTX *c = (SOCRATES_MODEM_CTX *)modem_ctx;
+    uint8_t *rx;
+
+    if (!c || !x) return 0;
+    rx = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, SOCRATES_QMI_MAX_PAYLOAD, TAG_MODEM);
+    if (!rx) {
+        x->Status = SOCRATES_SMS_STATUS_FAIL;
+        return 1;
+    }
+    KeWaitForSingleObject(&c->sms_mutex, Executive, KernelMode, FALSE, NULL);
+    x->Status = SOCRATES_SMS_STATUS_FAIL;
+    switch (x->Op) {
+    case SOCRATES_SMS_OP_QUERY_CONFIG: wms_fill_config_locked(c, x, rx); break;
+    case SOCRATES_SMS_OP_SET_CONFIG:   wms_set_config_locked(c, x, rx); break;
+    case SOCRATES_SMS_OP_READ:         wms_read_locked(c, x, rx); break;
+    case SOCRATES_SMS_OP_SEND:         wms_send_locked(c, x, rx); break;
+    case SOCRATES_SMS_OP_DELETE:       wms_delete_locked(c, x, rx); break;
+    case SOCRATES_SMS_OP_STORE_STATUS: wms_store_status_locked(c, x, rx); break;
+    case SOCRATES_SMS_OP_POLL_EVENTS:  wms_poll_locked(c, x, rx); break;
+    default: x->Status = SOCRATES_SMS_STATUS_INVALID; break;
+    }
+    KeReleaseMutex(&c->sms_mutex, FALSE);
+    ExFreePoolWithTag(rx, TAG_MODEM);
+    return 1;
+}
+
 static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STATE *state)
 {
     SOCRATES_MODEM_CTX *c = (SOCRATES_MODEM_CTX *)modem_ctx;
@@ -3881,6 +4584,14 @@ static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STA
         c->status.nas_rsrp_dbm = 0;
         c->status.home_net_name[0] = '\0';
         KeReleaseSpinLock(&c->status_lock, irql);
+        c->sms_inited = 0;
+        c->sms_init_fail_logged = 0;
+        {
+            KIRQL wms_irql;
+            KeAcquireSpinLock(&c->wms_ind_lock, &wms_irql);
+            c->wms_ind_head = c->wms_ind_tail = c->wms_ind_count = 0;
+            KeReleaseSpinLock(&c->wms_ind_lock, wms_irql);
+        }
         modem_write_reg_dword(L"ActiveSlot", target);
         InterlockedExchange(&c->slot_switch_pending, 1);
         if (state) modem_wwan_fill_state(c, state);
@@ -4125,6 +4836,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
     KeInitializeSpinLock(&c->net_bridge_lock);
     ExInitializeFastMutex(&c->xfer_mutex);
     KeInitializeMutex(&c->wwan_mutex, 0);
+    KeInitializeMutex(&c->sms_mutex, 0);
+    KeInitializeSpinLock(&c->wms_ind_lock);
     c->wwan_radio_sw_on = 1u;
     c->wwan_mtu = 1432u;
     {
@@ -4169,7 +4882,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v1.0 START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v1.1 SMS START ===\r\n");
     mlog_flush(c);
 
     HANDLE th = NULL;
