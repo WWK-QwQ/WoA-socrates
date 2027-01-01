@@ -1,8 +1,8 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.0` / `SocratesNet v3.1.9.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.1` / `SocratesNet v3.2.0.0`)
 
-* `SocratesModem.sys` v2.0 provides a QMI **WMS** (service `0x05`) client and reads the
+* `SocratesModem.sys` v2.1 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
   subscription) with a QMI **UIM EF_MSISDN** fallback (`GET_FILE_ATTRIBUTES` +
   `READ_RECORD`). It also supports optional per-slot registry fallbacks
@@ -11,7 +11,7 @@
   ready and its primary-gw session is mapped to the active slot (the same gate as DMS).
   Cached WMS state is dropped when the UIM gateway mapping, slot or UIM readiness changes.
   RAW_SEND retries QMI `qr=1 qe=52/53` rejections up to 8 times (800ms gap).
-* `SocratesNet.sys` v3.1.9.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
+* `SocratesNet.sys` v3.2.0.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
   and implements MBIM SMS CID 1..5; `SUBSCRIBER_READY_STATUS` carries the real SIM MSISDN.
 * Card 1 has been verified on device for MT receive, MO send and MSISDN reporting.
   Card 2 DMS primary binding (sub=1) and the UIM EF_MSISDN fallback both work, and the
@@ -42,7 +42,19 @@
   whenever possible, while an explicit 0 forces the 3GPP GW/NAS transport; this driver
   has no IMS stack. a11 also logs WMS Get Primary Client (`0x0057`), Get Subscription
   Binding (`0x0058`) and Get Service Ready Status (`0x005C`) as `pcli=`, `wbind=` and
-  `sready=` in the ready and send-diag lines. Device verification is pending.
+  `sready=` in the ready and send-diag lines.
+* a11 device test: `pcli=1` (primary client), `wbind=0` (primary subscription) and
+  `sready=1` (3GPP SMS service ready) were all healthy, yet on 5G NR the transport
+  registration stayed `treg=0` and RAW_SEND returned `qe=53` even with SMS-on-IMS=FALSE.
+  **On 4G LTE the same driver successfully sent SMS on card 1** (`[SMS] raw send ok
+  len=15 ref=12`), and the user confirmed 4G send/receive works. The failure is therefore
+  specific to SMS transport registration on 5G NR.
+* a12 adds a reversible LTE control test and NAS SMS-domain diagnostics. Registry DWORD
+  `SmsForceLte` (off by default) makes the driver send NAS Set System Selection Preference
+  (`0x0033`) with Mode Preference TLV `0x11` = GSM|UMTS|LTE (`0x001C`) and Change Duration
+  TLV `0x17` = 0 (until next power cycle; no NV write). It also queries NAS Get System Info
+  (`0x004D`) TLVs `0x38/0x3B/0x3D` and logs `smsdom_lte/gsm/wcdma` (0=no SMS, 1=IMS, 2=1X,
+  3=3GPP) in the send-diag line. Device verification is pending.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
