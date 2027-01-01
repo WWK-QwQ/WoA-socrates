@@ -47,6 +47,9 @@
   后续线索：LM940 QMI 文档确认 RAW_SEND 省略 TLV 0x13 时 "WMS uses IMS whenever possible"；
   Qualcomm NV 项 `/nv/item_files/modem/mmode/sms_domain_pref`（00=不允许 IMS，01=IMS 优先）
   控制短信域偏好，但写 NV 与项目“零 UFS NV 写入”原则冲突，需单独评估；部分 5G SA 网络只支持
-  SMS over NAS，常见做法是回落到 LTE 或屏蔽 5G SA 频段。
+  SMS over NAS，常见做法是回落到 LTE 或屏蔽 5G SA 频段。可逆 LTE 对照方案：NAS Set System
+  Selection Preference (0x0033) TLV 0x11 Mode Preference（u16，LTE=0x10）+ TLV 0x17
+  Change Duration 0（until next power cycle）；NAS Get System Info (0x004D) TLV 0x38 LTE
+  SMS Domain（0=NoSMS、1=IMS、2=1X、3=3GPP）可用于确认 Modem 当前短信域。
 - [ ] 若仍需内置占位号或新版 SMS App 等替代方案，待明确确认后再加。
 - [ ] IMS/VoLTE 语音（不在当前目标内）。
