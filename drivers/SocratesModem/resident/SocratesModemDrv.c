@@ -180,6 +180,13 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
  * secondary UIM session exists. */
 #define MODEM_DMS_SUB_PRIMARY    1u
 
+/* WMS Bind Subscription is a 0-based subscription index (0=primary, 1=secondary).
+ * This driver has a single primary-gw-provisioning UIM session (moved to the
+ * active slot), so WMS must stay bound to primary too. */
+#define MODEM_WMS_SUB_PRIMARY    0u
+#define MODEM_WMS_SEND_ATTEMPTS  8u
+#define MODEM_WMS_SEND_RETRY_MS  800u
+
 /* ============================================================================
  * Minimal ring log -> C:\Users\Public\socrates_modem_drv.log
  * ========================================================================== */
@@ -2271,7 +2278,14 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
         uint16_t rawl = 0u;
         const uint8_t *rawp = radio_qmi_find_tlv(data, len, 0x10u, &rawl);
         if (rawp && rawl >= 9u) {
+            uint16_t prev_gw_pri = c->status.uim_gw_pri;
             c->status.uim_gw_pri = le16(rawp + 0u);
+            if (prev_gw_pri != c->status.uim_gw_pri) {
+                /* The primary-gw provisioning session moved (or was dropped). */
+                c->sms_inited = 0;
+                c->sms_init_fail_logged = 0;
+                c->sms_init_retry.QuadPart = 0;
+            }
             uint8_t nslots = rawp[8];
             c->slot_present[0] = 0u; c->slot_present[1] = 0u;
             c->slot_app_state[0] = 0u; c->slot_app_state[1] = 0u;
@@ -2309,6 +2323,9 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
             uint32_t sel = c->selected_slot_idx;
             if (sel != prev_sel) {
                 memset(c->msisdn, 0, sizeof(c->msisdn));
+                c->sms_inited = 0;
+                c->sms_init_fail_logged = 0;
+                c->sms_init_retry.QuadPart = 0;
                 c->dms_sub_target = sel + 1u;
                 c->dms_sub_bound = 0u;
                 c->dms_bind_mode = 0u;
@@ -2355,6 +2372,9 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
             }
             if (c->status.uim_app_state != 7u) {
                 memset(c->msisdn, 0, sizeof(c->msisdn));
+                c->sms_inited = 0;
+                c->sms_init_fail_logged = 0;
+                c->sms_init_retry.QuadPart = 0;
                 c->dms_msisdn_txn = 0u;
                 c->dms_msisdn_have_result = 0u;
                 c->uim_msisdn_txn = 0u;
@@ -4763,12 +4783,25 @@ static int wms_flag_to_tag(uint32_t flag, uint8_t *tag)
     }
 }
 
+/* The UIM primary-gw session must actually be provisioned to the active slot
+ * before WMS is bound/initialized.  This mirrors the DMS gate: uim_gw_pri's
+ * high byte is the active physical slot index (0/1). */
+static int wms_uim_gate_ok(SOCRATES_MODEM_CTX *c)
+{
+    if (!c || c->selected_slot_idx >= 2u) return 0;
+    if (c->status.uim_app_state != 7u) return 0;
+    uint16_t gw = c->status.uim_gw_pri;
+    if (gw == 0xffffu) return 0;
+    return (((gw >> 8) & 0xffu) == c->selected_slot_idx) ? 1 : 0;
+}
+
 static int wms_ready_to_init(SOCRATES_MODEM_CTX *c)
 {
     if (!c || c->wms_port == 0u || !c->wwan_radio_sw_on) return 0;
-    /* The modem's periodic DMS/UIM status poll must have reached ONLINE/USIM-ready. */
-    if (c->status.dms_op_mode != 0u || c->status.uim_app_state != 7u) return 0;
-    return 1;
+    /* The modem's periodic DMS/UIM status poll must have reached ONLINE, and
+     * the primary-gw session must be on the active slot. */
+    if (c->status.dms_op_mode != 0u) return 0;
+    return wms_uim_gate_ok(c);
 }
 
 static int wms_get_store_max_size(SOCRATES_MODEM_CTX *c, uint32_t storage,
@@ -4906,12 +4939,21 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
 {
     uint8_t tlvs[128];
     uint8_t one = 1u;
-    uint8_t wms_sub = (c->selected_slot_idx < 2u) ? (uint8_t)c->selected_slot_idx : 0u;
+    uint8_t wms_sub = MODEM_WMS_SUB_PRIMARY;
     uint32_t tlen, rlen = 0u;
     uint16_t qr = 0xffffu, qe = 0xffffu;
     int fail_step = 0;
 
     if (c->sms_inited) {
+        if (!wms_uim_gate_ok(c)) {
+            /* The gateway session moved or is being reprovisioned.  Drop the
+             * cached WMS client so the next SMS operation re-initializes it
+             * on the current primary-gw session. */
+            c->sms_inited = 0;
+            c->sms_init_fail_logged = 0;
+            c->sms_init_retry.QuadPart = 0;
+            return 0;
+        }
         /* A UIM-not-ready window during slot switching can make init fall
          * back to NV.  Once the UIM is ready again, retry so SMS list/read
          * does not stay on the transient NV storage. */
@@ -4929,9 +4971,10 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
         if (c->sms_init_retry.QuadPart != 0 && now.QuadPart < c->sms_init_retry.QuadPart) return 0;
     }
 
-    /* 1. Bind WMS to the active logical subscription (0=Primary, 1=Secondary, best effort).
-     *    Spacewar reference re-binds WMS after switching SIM slots; keeping it on
-     *    Primary would make SIM2 SMS operations target SIM1's subscription. */
+    /* 1. Bind WMS to the primary logical subscription (0=Primary, best effort).
+     *    This driver moves the single primary-gw-provisioning UIM session to the
+     *    active slot; binding WMS to secondary on SIM2 would target an
+     *    unprovisioned subscription (a5-a8 did this and SIM2 SMS_SEND failed). */
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &wms_sub, 1u);
     fail_step = 1;
     (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_BIND_SUB, tlvs, tlen, rx, &rlen,
@@ -5187,7 +5230,7 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     memcpy(raw + 3u, x->Pdu, x->PduLen);
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, raw, (uint16_t)(3u + x->PduLen));
     int sent = 0;
-    for (uint32_t attempt = 0u; attempt < 5u; ++attempt) {
+    for (uint32_t attempt = 0u; attempt < MODEM_WMS_SEND_ATTEMPTS; ++attempt) {
         rlen = 0u;
         qr = 0xffffu;
         qe = 0xffffu;
@@ -5198,13 +5241,15 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             break;
         }
         /* Retry only explicit device/network-not-ready rejections from the
-         * modem; the modem rejected the send, so a retry cannot duplicate it. */
-        if (!xfer_ok || qr != 1u || (qe != 52u && qe != 53u) || attempt == 4u) break;
+         * modem; the modem rejected the send, so a retry cannot duplicate it.
+         * modem_qmi_xfer_sync returns 0 for a QMI failure response, so qr/qe
+         * (not xfer_ok) are the authoritative fields here. */
+        if (qr != 1u || (qe != 52u && qe != 53u) || attempt == MODEM_WMS_SEND_ATTEMPTS - 1u) break;
         mlog_str(c, "[SMS] send retry n="); mlog_u32(c, attempt + 1u);
         mlog_str(c, " qr="); mlog_u32(c, qr);
         mlog_str(c, " qe="); mlog_u32(c, qe);
         mlog_str(c, "\r\n"); mlog_flush(c);
-        sleep_ms(800u);
+        sleep_ms(MODEM_WMS_SEND_RETRY_MS);
     }
     if (!sent) {
         x->Status = SOCRATES_SMS_STATUS_FAIL;
@@ -5782,7 +5827,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v1.7 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v1.8 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY START ===\r\n");
     if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
     if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
     mlog_flush(c);
