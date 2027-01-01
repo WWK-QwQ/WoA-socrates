@@ -44,5 +44,9 @@
 - [ ] a11 真机验证：两张卡发送是否出现 `raw send ok`；若仍 53，根据 `sready`/`pcli`/`wbind`/`treg` 判断是 5G NR 短信传输/IMS 限制还是订阅绑定问题。
 - [ ] 关键对照：SIM1 开机后不切卡直接发送；如能锁定 LTE，补测 LTE 下发送。
 - [ ] 若最终确认 5G SA 下必须使用 SMS over IMS，评估是否扩展 IMS 路径（当前目标不含语音 IMS）。
+  后续线索：LM940 QMI 文档确认 RAW_SEND 省略 TLV 0x13 时 "WMS uses IMS whenever possible"；
+  Qualcomm NV 项 `/nv/item_files/modem/mmode/sms_domain_pref`（00=不允许 IMS，01=IMS 优先）
+  控制短信域偏好，但写 NV 与项目“零 UFS NV 写入”原则冲突，需单独评估；部分 5G SA 网络只支持
+  SMS over NAS，常见做法是回落到 LTE 或屏蔽 5G SA 频段。
 - [ ] 若仍需内置占位号或新版 SMS App 等替代方案，待明确确认后再加。
 - [ ] IMS/VoLTE 语音（不在当前目标内）。
