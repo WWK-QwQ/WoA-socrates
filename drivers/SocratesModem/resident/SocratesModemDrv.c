@@ -146,6 +146,7 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
 #define WMS_MSG_GET_STORE_MAX    0x0036u
 #define WMS_MSG_SEND_ACK         0x0037u
 #define WMS_MSG_SET_PRIMARY      0x0045u
+#define WMS_MSG_GET_TRANSPORT_REG 0x004Au
 #define WMS_MSG_BIND_SUB         0x004Cu
 #define WMS_STORAGE_UIM          0u
 
@@ -4804,6 +4805,26 @@ static int wms_ready_to_init(SOCRATES_MODEM_CTX *c)
     return wms_uim_gate_ok(c);
 }
 
+/* QMI WMS Get Transport Network Registration Status (0x004A), TLV 0x10:
+ * 0=no service, 1=in process, 2=failure, 3=limited service, 4=full service.
+ * This is the SMS transport's view of network readiness and is diagnostic
+ * only: RAW_SEND itself is still the authoritative test. */
+static int wms_get_transport_reg_status(SOCRATES_MODEM_CTX *c, uint8_t *status_out, uint8_t *rx)
+{
+    uint32_t rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    if (!c || !status_out) return 0;
+    *status_out = 0xFFu;
+    int ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_GET_TRANSPORT_REG, NULL, 0u, rx, &rlen,
+                                 2000u, &qr, &qe);
+    if (!ok || qr != 0u || qe != 0u) return 0;
+    uint16_t l = 0u;
+    const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x10u, &l);
+    if (!p || l < 1u) return 0;
+    *status_out = p[0];
+    return 1;
+}
+
 static int wms_get_store_max_size(SOCRATES_MODEM_CTX *c, uint32_t storage,
                                   uint32_t *max_out, uint32_t *free_out, int *has_free,
                                   uint8_t *rx)
@@ -4823,7 +4844,13 @@ static int wms_get_store_max_size(SOCRATES_MODEM_CTX *c, uint32_t storage,
         tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &mode, 1u);
         ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_GET_STORE_MAX, tlvs, tlen, rx, &rlen,
                                  3000u, &qr, &qe);
-        if (!ok || qr != 0u || qe != 0u) return 0;
+        if (!ok || qr != 0u || qe != 0u) {
+            mlog_str(c, "[SMS] WMS store max fail storage="); mlog_u32(c, storage);
+            mlog_str(c, " qr="); mlog_u32(c, qr);
+            mlog_str(c, " qe="); mlog_u32(c, qe);
+            mlog_str(c, "\r\n");
+            return 0;
+        }
     }
     uint16_t l = 0u;
     const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x01u, &l);
@@ -4943,6 +4970,8 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
     uint32_t tlen, rlen = 0u;
     uint16_t qr = 0xffffu, qe = 0xffffu;
     int fail_step = 0;
+    int bind_ok = 0, pri_ok = 0, routes_ok = 0;
+    uint8_t treg = 0xFFu;
 
     if (c->sms_inited) {
         if (!wms_uim_gate_ok(c)) {
@@ -4977,9 +5006,9 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
      *    unprovisioned subscription (a5-a8 did this and SIM2 SMS_SEND failed). */
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &wms_sub, 1u);
     fail_step = 1;
-    (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_BIND_SUB, tlvs, tlen, rx, &rlen,
-                              2000u, &qr, &qe);
-    if (qr != 0u || qe != 0u) {
+    bind_ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_BIND_SUB, tlvs, tlen, rx, &rlen,
+                                  2000u, &qr, &qe) && qr == 0u && qe == 0u;
+    if (!bind_ok) {
         mlog_str(c, "[SMS] WMS bind sub="); mlog_u32(c, wms_sub);
         mlog_str(c, " fail qr="); mlog_u32(c, qr);
         mlog_str(c, " qe="); mlog_u32(c, qe);
@@ -4988,8 +5017,13 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
     /* 2. Claim primary WMS client (best effort). */
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &one, 1u);
     fail_step = 2;
-    (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_PRIMARY, tlvs, tlen, rx, &rlen,
-                              2000u, &qr, &qe);
+    pri_ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_PRIMARY, tlvs, tlen, rx, &rlen,
+                                 2000u, &qr, &qe) && qr == 0u && qe == 0u;
+    if (!pri_ok) {
+        mlog_str(c, "[SMS] WMS set primary fail qr="); mlog_u32(c, qr);
+        mlog_str(c, " qe="); mlog_u32(c, qe);
+        mlog_str(c, "\r\n");
+    }
 
     /* 3. Pick UIM SMS storage, falling back to NV. */
     fail_step = 3;
@@ -5023,16 +5057,21 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
         routes[18] = 0u; routes[19] = 4u; routes[20] = (uint8_t)c->sms_storage; routes[21] = 1u;
         tlen = wwan_tlv_add(tlvs, 0u, 0x01u, routes, 22u);
         tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &one, 1u);
-        (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_ROUTES, tlvs, tlen, rx, &rlen,
-                                  3000u, &qr, &qe);
-        if (qr != 0u || qe != 0u) {
+        routes_ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_ROUTES, tlvs, tlen, rx, &rlen,
+                                        3000u, &qr, &qe) && qr == 0u && qe == 0u;
+        if (!routes_ok) {
             min_route[0] = 1u; min_route[1] = 0u;
             min_route[2] = 0u; min_route[3] = 4u;
             min_route[4] = (uint8_t)c->sms_storage; min_route[5] = 1u;
             tlen = wwan_tlv_add(tlvs, 0u, 0x01u, min_route, 6u);
             tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &one, 1u);
-            (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_ROUTES, tlvs, tlen, rx, &rlen,
-                                      3000u, &qr, &qe);
+            routes_ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_SET_ROUTES, tlvs, tlen, rx, &rlen,
+                                            3000u, &qr, &qe) && qr == 0u && qe == 0u;
+        }
+        if (!routes_ok) {
+            mlog_str(c, "[SMS] WMS set routes fail qr="); mlog_u32(c, qr);
+            mlog_str(c, " qe="); mlog_u32(c, qe);
+            mlog_str(c, "\r\n");
         }
     }
 
@@ -5066,9 +5105,19 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
 
     c->sms_inited = 1;
     c->sms_init_retry.QuadPart = 0;
+    (void)wms_get_transport_reg_status(c, &treg, rx);
     mlog_str(c, "[SMS] WMS ready storage=");
     mlog_str(c, c->sms_storage == WMS_STORAGE_NV ? "NV" : "UIM");
     mlog_str(c, " sub="); mlog_u32(c, wms_sub);
+    mlog_str(c, " bind="); mlog_str(c, bind_ok ? "ok" : "fail");
+    mlog_str(c, " pri="); mlog_str(c, pri_ok ? "ok" : "fail");
+    mlog_str(c, " routes="); mlog_str(c, routes_ok ? "ok" : "fail");
+    mlog_str(c, " treg=");
+    if (treg == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, treg);
+    mlog_str(c, " nas="); mlog_u32(c, c->status.nas_reg_state);
+    mlog_str(c, "/"); mlog_u32(c, c->status.nas_cs_attach);
+    mlog_str(c, "/"); mlog_u32(c, c->status.nas_ps_attach);
+    mlog_str(c, " rat="); mlog_u32(c, c->status.nas_rat);
     mlog_str(c, "\r\n");
     mlog_flush(c);
     return 1;
@@ -5230,7 +5279,26 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     memcpy(raw + 3u, x->Pdu, x->PduLen);
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, raw, (uint16_t)(3u + x->PduLen));
     int sent = 0;
+    int diag_logged = 0;
     for (uint32_t attempt = 0u; attempt < MODEM_WMS_SEND_ATTEMPTS; ++attempt) {
+        if (attempt > 0u) {
+            /* Every retry starts from a fresh WMS client.  WMS init only
+             * requires SET_EVENT_REPORT to succeed, so a window right after
+             * UIM provisioning can leave bind / set-primary / routes only
+             * partially applied; re-running the whole sequence gives the
+             * modem another chance once the SIM is fully ready. */
+            c->sms_inited = 0;
+            c->sms_init_fail_logged = 0;
+            c->sms_init_retry.QuadPart = 0;
+            int reinit_ok = wms_ensure_init_locked(c, rx);
+            mlog_str(c, "[SMS] send reinit ok="); mlog_u32(c, reinit_ok ? 1u : 0u);
+            mlog_str(c, "\r\n"); mlog_flush(c);
+            if (!reinit_ok) {
+                if (attempt == MODEM_WMS_SEND_ATTEMPTS - 1u) break;
+                sleep_ms(MODEM_WMS_SEND_RETRY_MS);
+                continue;
+            }
+        }
         rlen = 0u;
         qr = 0xffffu;
         qe = 0xffffu;
@@ -5245,6 +5313,21 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
          * modem_qmi_xfer_sync returns 0 for a QMI failure response, so qr/qe
          * (not xfer_ok) are the authoritative fields here. */
         if (qr != 1u || (qe != 52u && qe != 53u) || attempt == MODEM_WMS_SEND_ATTEMPTS - 1u) break;
+        if (!diag_logged) {
+            diag_logged = 1;
+            uint8_t treg = 0xFFu;
+            (void)wms_get_transport_reg_status(c, &treg, rx);
+            mlog_str(c, "[SMS] send diag treg=");
+            if (treg == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, treg);
+            mlog_str(c, " nas="); mlog_u32(c, c->status.nas_reg_state);
+            mlog_str(c, "/"); mlog_u32(c, c->status.nas_cs_attach);
+            mlog_str(c, "/"); mlog_u32(c, c->status.nas_ps_attach);
+            mlog_str(c, " rat="); mlog_u32(c, c->status.nas_rat);
+            mlog_str(c, " uim="); mlog_u32(c, c->status.uim_app_state);
+            mlog_str(c, " gw="); mlog_u32(c, c->status.uim_gw_pri);
+            mlog_str(c, " slot="); mlog_u32(c, c->selected_slot_idx);
+            mlog_str(c, "\r\n");
+        }
         mlog_str(c, "[SMS] send retry n="); mlog_u32(c, attempt + 1u);
         mlog_str(c, " qr="); mlog_u32(c, qr);
         mlog_str(c, " qe="); mlog_u32(c, qe);
@@ -5827,7 +5910,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v1.8 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v1.9 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT START ===\r\n");
     if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
     if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
     mlog_flush(c);
