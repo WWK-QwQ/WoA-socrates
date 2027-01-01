@@ -1,19 +1,21 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.6` / `SocratesNet v3.1.5.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.7` / `SocratesNet v3.1.6.0`)
 
-* `SocratesModem.sys` v1.6 adds a QMI **WMS** (service `0x05`) client and reads the
+* `SocratesModem.sys` v1.7 adds a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
   subscription) with a QMI **UIM EF_MSISDN** fallback (`GET_FILE_ATTRIBUTES` +
-  `READ_RECORD`).
-* `SocratesNet.sys` v3.1.5.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
+  `READ_RECORD`). It also supports optional per-slot registry fallbacks
+  `FallbackMsisdn1`/`FallbackMsisdn2` (REG_SZ, off by default, never logged).
+* `SocratesNet.sys` v3.1.6.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
   and implements MBIM SMS CID 1..5; `SUBSCRIBER_READY_STATUS` carries the real SIM MSISDN.
 * Card 1 has been verified on device for MT receive, MO send and MSISDN reporting.
   Card 2 DMS primary binding (sub=1) and the UIM EF_MSISDN fallback both work, but the
   test SIM2 has two empty EF_MSISDN records (28 bytes each), so it has no stored MSISDN;
-  a Chat-compatible number-display option is pending a user choice.
+  `FallbackMsisdn2` can provide a real number or an explicitly accepted placeholder.
 * WMS now drops a transient NV-storage fallback and re-initializes for UIM once the UIM
-  is ready again (`[SMS] WMS reinit UIM`); this fix is in the tree awaiting the next test build.
+  is ready again (`[SMS] WMS reinit UIM`); this fix is included in the a8 test build
+  pending device verification.
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
 
 ## Live 5G NR SA + IPA v5.5 + Windows 11 ARM64 NDIS 6.30 Adapter (2026-12-16)
