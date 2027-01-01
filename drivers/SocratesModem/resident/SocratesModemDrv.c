@@ -334,6 +334,10 @@ typedef struct _SOCRATES_MODEM_CTX {
     /* Live status snapshot */
     LARGE_INTEGER boot_time_100ns;
     SOCRATES_MODEM_STATUS status;
+    /* Latest NAS serving-system RAT list (8=LTE, 12=NR5G), for diagnostics.
+     * Kept outside the shared status ABI; protected by status_lock. */
+    uint8_t  nas_nifs;
+    uint8_t  nas_rats[4];
 
     /* IPA v5.5 + APPS SMMU (0x4A0/0x4A2) state */
     volatile uint8_t *ipa_smmu;
@@ -2180,6 +2184,22 @@ static int send_qmi_uim_read_record(SOCRATES_MODEM_CTX *c, uint8_t session_type,
     return 1;
 }
 
+/* Store a parsed NAS Get Serving System result (caller holds status_lock). */
+static void nas_store_serving_unlocked(SOCRATES_MODEM_CTX *c, const radio_nas_serving_sys *ss)
+{
+    if (!c || !ss) return;
+    c->status.nas_reg_state = ss->reg_state;
+    c->status.nas_cs_attach = ss->cs_attach;
+    c->status.nas_ps_attach = ss->ps_attach;
+    c->status.nas_rat = (ss->num_radio_ifs > 0u) ? ss->radio_ifs[0] : 0u;
+    c->nas_nifs = (ss->num_radio_ifs <= 4u) ? ss->num_radio_ifs : 4u;
+    memset(c->nas_rats, 0, sizeof(c->nas_rats));
+    for (uint32_t i = 0u; i < c->nas_nifs; ++i) c->nas_rats[i] = ss->radio_ifs[i];
+    if (ss->has_plmn) { c->status.nas_mcc = ss->mcc; c->status.nas_mnc = ss->mnc; }
+    if (ss->reg_state == 1u) c->status.state = 2u;
+    else if (c->status.dms_op_mode == 0u && c->status.state < 2u) c->status.state = 1u;
+}
+
 static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const uint8_t *data, uint32_t len)
 {
     radio_qmi_header hdr;
@@ -2552,13 +2572,7 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
         if (hdr.msg_id == RADIO_NAS_GET_SERVING_SYSTEM && qok) {
             radio_nas_serving_sys ss;
             if (radio_qmi_parse_nas_serving(data, len, &ss)) {
-                c->status.nas_reg_state = ss.reg_state;
-                c->status.nas_cs_attach = ss.cs_attach;
-                c->status.nas_ps_attach = ss.ps_attach;
-                c->status.nas_rat = (ss.num_radio_ifs > 0u) ? ss.radio_ifs[0] : 0u;
-                if (ss.has_plmn) { c->status.nas_mcc = ss.mcc; c->status.nas_mnc = ss.mnc; }
-                if (ss.reg_state == 1u) c->status.state = 2u;
-                else if (c->status.dms_op_mode == 0u && c->status.state < 2u) c->status.state = 1u;
+                nas_store_serving_unlocked(c, &ss);
             }
         } else if (hdr.msg_id == RADIO_NAS_GET_SIGNAL_INFO && qok) {
             radio_nas_signal_info sig;
@@ -3731,6 +3745,8 @@ restart_mpss:;
         KIRQL irql;
         KeAcquireSpinLock(&c->status_lock, &irql);
         memset(&c->status, 0, sizeof(c->status));
+        c->nas_nifs = 0u;
+        memset(c->nas_rats, 0, sizeof(c->nas_rats));
         c->status.version = SOCRATES_MODEM_STATUS_VERSION;
         c->status.dms_op_mode = 0xffu;
         c->status.uim_gw_pri = 0xffffu;
@@ -4948,6 +4964,26 @@ static int nas_get_sms_domain(SOCRATES_MODEM_CTX *c, uint8_t *lte_out, uint8_t *
     return 1;
 }
 
+/* Synchronous NAS Get Serving System (0x0024): refresh the cached RAT list
+ * right before a send so the diagnostics do not report a stale RAT from the
+ * 3-second background poll.  Returns 1 when the cache was updated. */
+static int nas_query_serving_sync(SOCRATES_MODEM_CTX *c, uint8_t *rx)
+{
+    uint32_t rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    radio_nas_serving_sys ss;
+    if (!c || !rx) return 0;
+    int ok = modem_qmi_xfer_sync(c, NAS_SVC_ID, RADIO_NAS_GET_SERVING_SYSTEM, NULL, 0u,
+                                 rx, &rlen, 3000u, &qr, &qe);
+    if (!ok || qr != 0u || qe != 0u) return 0;
+    if (!radio_qmi_parse_nas_serving(rx, rlen, &ss)) return 0;
+    KIRQL irql;
+    KeAcquireSpinLock(&c->status_lock, &irql);
+    nas_store_serving_unlocked(c, &ss);
+    KeReleaseSpinLock(&c->status_lock, irql);
+    return 1;
+}
+
 static int wms_get_store_max_size(SOCRATES_MODEM_CTX *c, uint32_t storage,
                                   uint32_t *max_out, uint32_t *free_out, int *has_free,
                                   uint8_t *rx)
@@ -5082,6 +5118,36 @@ static int wms_list_request(SOCRATES_MODEM_CTX *c, uint32_t storage, uint8_t tag
         return 0;
     }
     if (rlen_out) *rlen_out = rlen;
+    return 1;
+}
+
+/* Diagnostic RAT fields: current first RAT plus the full interface list from
+ * the last NAS Get Serving System (e.g. 12 alone = 5G NR SA, 8+12 = LTE/EN-DC). */
+static void wms_log_rat(SOCRATES_MODEM_CTX *c)
+{
+    mlog_str(c, " rat="); mlog_u32(c, c->status.nas_rat);
+    mlog_str(c, " nrat="); mlog_u32(c, c->nas_nifs);
+    mlog_str(c, " ratifs=");
+    uint32_t n = c->nas_nifs;
+    if (n > 4u) n = 4u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (i > 0u) mlog_str(c, ",");
+        mlog_u32(c, c->nas_rats[i]);
+    }
+}
+
+/* Decide whether a failed RAW_SEND stops the retry loop (1) or is retried (0).
+ * Explicit qr=1/qe=52 (DeviceNotReady) or 53 (NetworkNotReady) retries up to
+ * the attempt cap; a QMI transaction timeout (no response at all, qr/qe stay
+ * 0xFFFF) is retried exactly once.  The modem never acknowledged the request,
+ * so the message was not confirmed as accepted; the single timeout retry is a
+ * recovery path for transient modem stalls (e.g. right after a slot switch). */
+static int wms_send_should_stop(uint16_t qr, uint16_t qe, uint32_t attempt,
+                                uint32_t timeout_retries)
+{
+    if (attempt == MODEM_WMS_SEND_ATTEMPTS - 1u) return 1;
+    if (qr == 1u && (qe == 52u || qe == 53u)) return 0;
+    if (qr == 0xFFFFu && qe == 0xFFFFu && timeout_retries == 0u) return 0;
     return 1;
 }
 
@@ -5253,7 +5319,7 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
     mlog_str(c, " nas="); mlog_u32(c, c->status.nas_reg_state);
     mlog_str(c, "/"); mlog_u32(c, c->status.nas_cs_attach);
     mlog_str(c, "/"); mlog_u32(c, c->status.nas_ps_attach);
-    mlog_str(c, " rat="); mlog_u32(c, c->status.nas_rat);
+    wms_log_rat(c);
     mlog_str(c, " pcli=");
     if (pcli == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, pcli);
     mlog_str(c, " wbind=");
@@ -5412,6 +5478,9 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
         x->Status = SOCRATES_SMS_STATUS_INVALID;
         return;
     }
+    /* Refresh the cached RAT right before sending so "send diag" and the
+     * success log report the modem's real current RAT, not a stale poll. */
+    (void)nas_query_serving_sync(c, rx);
     if (!wms_ensure_init_locked(c, rx)) {
         x->Status = SOCRATES_SMS_STATUS_NOTREADY;
         return;
@@ -5430,6 +5499,7 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     }
     int sent = 0;
     int diag_logged = 0;
+    uint32_t timeout_retries = 0u;
     for (uint32_t attempt = 0u; attempt < MODEM_WMS_SEND_ATTEMPTS; ++attempt) {
         if (attempt > 0u) {
             /* Every retry starts from a fresh WMS client.  WMS init only
@@ -5458,16 +5528,21 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             sent = 1;
             break;
         }
-        /* Retry only explicit device/network-not-ready rejections from the
-         * modem; the modem rejected the send, so a retry cannot duplicate it.
-         * modem_qmi_xfer_sync returns 0 for a QMI failure response, so qr/qe
-         * (not xfer_ok) are the authoritative fields here. */
-        if (qr != 1u || (qe != 52u && qe != 53u) || attempt == MODEM_WMS_SEND_ATTEMPTS - 1u) break;
+        /* Retry explicit device/network-not-ready rejections from the modem,
+         * where the modem rejected the send so a retry cannot duplicate it.
+         * A QMI transaction timeout (qr/qe stay 0xFFFF, no response at all) is
+         * retried exactly once via wms_send_should_stop().  modem_qmi_xfer_sync
+         * returns 0 for a QMI failure response, so qr/qe (not xfer_ok) are the
+         * authoritative fields here. */
+        int is_timeout = (qr == 0xFFFFu && qe == 0xFFFFu) ? 1 : 0;
+        if (wms_send_should_stop(qr, qe, attempt, timeout_retries)) break;
+        if (is_timeout) timeout_retries++;
         if (!diag_logged) {
             diag_logged = 1;
             uint8_t treg = 0xFFu;
             uint8_t sready = 0xFFu, pcli = 0xFFu, wbind = 0xFFu;
             uint8_t lte_dom = 0xFFu, gsm_dom = 0xFFu, wcdma_dom = 0xFFu;
+            (void)nas_query_serving_sync(c, rx);
             (void)wms_get_transport_reg_status(c, &treg, rx);
             (void)wms_get_service_ready(c, &sready, rx);
             (void)wms_get_primary_client(c, &pcli, rx);
@@ -5478,7 +5553,7 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             mlog_str(c, " nas="); mlog_u32(c, c->status.nas_reg_state);
             mlog_str(c, "/"); mlog_u32(c, c->status.nas_cs_attach);
             mlog_str(c, "/"); mlog_u32(c, c->status.nas_ps_attach);
-            mlog_str(c, " rat="); mlog_u32(c, c->status.nas_rat);
+            wms_log_rat(c);
             mlog_str(c, " uim="); mlog_u32(c, c->status.uim_app_state);
             mlog_str(c, " gw="); mlog_u32(c, c->status.uim_gw_pri);
             mlog_str(c, " slot="); mlog_u32(c, c->selected_slot_idx);
@@ -5495,6 +5570,10 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             mlog_str(c, " smsdom_wcdma=");
             if (wcdma_dom == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, wcdma_dom);
             mlog_str(c, "\r\n");
+        }
+        if (is_timeout) {
+            mlog_str(c, "[SMS] send timeout (no QMI response), retrying once\r\n");
+            mlog_flush(c);
         }
         mlog_str(c, "[SMS] send retry n="); mlog_u32(c, attempt + 1u);
         mlog_str(c, " qr="); mlog_u32(c, qr);
@@ -5516,8 +5595,11 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     }
     x->MessageReference = le16(p);
     x->Status = SOCRATES_SMS_STATUS_OK;
+    (void)nas_query_serving_sync(c, rx);
     mlog_str(c, "[SMS] raw send ok len="); mlog_u32(c, x->PduLen);
-    mlog_str(c, " ref="); mlog_u32(c, x->MessageReference); mlog_str(c, "\r\n"); mlog_flush(c);
+    mlog_str(c, " ref="); mlog_u32(c, x->MessageReference);
+    wms_log_rat(c);
+    mlog_str(c, "\r\n"); mlog_flush(c);
 }
 
 static void wms_delete_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t *rx)
@@ -5743,6 +5825,8 @@ static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STA
         c->status.nas_cs_attach = 0u;
         c->status.nas_ps_attach = 0u;
         c->status.nas_rat = 0u;
+        c->nas_nifs = 0u;
+        memset(c->nas_rats, 0, sizeof(c->nas_rats));
         c->status.nas_mcc = 0u;
         c->status.nas_mnc = 0u;
         c->status.nas_rsrp_dbm = 0;
@@ -6079,7 +6163,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v2.1 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v2.2 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE START ===\r\n");
     if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
     if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
     if (c->sms_force_lte) mlog_str(c, "[NAS] SmsForceLte=1: force LTE SMS test (until next power cycle)\r\n");
