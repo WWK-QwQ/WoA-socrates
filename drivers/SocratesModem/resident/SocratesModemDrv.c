@@ -4835,7 +4835,17 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
     uint16_t qr = 0xffffu, qe = 0xffffu;
     int fail_step = 0;
 
-    if (c->sms_inited) return 1;
+    if (c->sms_inited) {
+        /* A UIM-not-ready window during slot switching can make init fall
+         * back to NV.  Once the UIM is ready again, retry so SMS list/read
+         * does not stay on the transient NV storage. */
+        if (c->sms_storage != WMS_STORAGE_NV || !wms_ready_to_init(c)) return 1;
+        c->sms_inited = 0;
+        c->sms_init_fail_logged = 0;
+        c->sms_init_retry.QuadPart = 0;
+        mlog_str(c, "[SMS] WMS reinit UIM\r\n");
+        mlog_flush(c);
+    }
     if (!wms_ready_to_init(c)) return 0;
     {
         LARGE_INTEGER now;
@@ -4955,7 +4965,9 @@ static void wms_fill_config_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, 
     x->StorageState = 0u;
     x->MaxMessageCount = 0u;
     x->Smsc[0] = '\0';
-    if (!inited && ready) inited = wms_ensure_init_locked(c, rx);
+    if (ready && (!inited || c->sms_storage == WMS_STORAGE_NV)) {
+        inited = wms_ensure_init_locked(c, rx);
+    }
     if (inited) {
         (void)wms_get_store_max_size(c, c->sms_storage, &max_msgs, &free_msgs, &has_free, rx);
         (void)wms_get_smsc(c, x->Smsc, (uint32_t)sizeof(x->Smsc), rx);
