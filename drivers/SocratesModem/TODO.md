@@ -33,6 +33,8 @@
 - [x] `SocratesNet.sys`：MBIM `UUID_SMS` 与 SMS CID 1..5、ReadyStatus 变化通知与切槽后补发。
 - [x] 卡1 真机验证：接收、发送（`MBIM SMS_SEND` → QMI `WMS RAW_SEND`）和真实 SIM MSISDN 读取。
 - [x] 离线验证：真实 libmbim 解析器（MSISDN/slots）、EF_MSISDN BCD 解码与 UIM 请求字节测试全部通过。
-- [ ] 卡2 真机复测：a7 将 DMS 改为始终绑定 primary（此前绑定 secondary 导致 `qe=37 UimUninitialized`）并启用 UIM 兜底，等待验证。
-- [ ] SIM 无 `EF_MSISDN` 时的 Chat 0.0.58.0 兼容方案（占位号码 / 手动配置 / 新版 SMS 应用）待用户选择。
+- [x] 卡2 真机复测（a7）：DMS `sub=1 slot=2` 返回 `qe=16`（NotProvisioned）；UIM 兜底从 ADF_USIM/DF_TELECOM 读到 `EF_MSISDN`（线性固定、2 条×28 B）但两条记录均为空，确认 SIM2 未写入号码。
+- [ ] SIM 无 `EF_MSISDN` 时的 Chat 0.0.58.0 兼容方案（占位号码 / 手动配置 / 新版 SMS 应用 / 仅用卡1）待用户选择，确定后与 WMS 修复一起出下一测试包。
+- [x] WMS 在 UIM 过渡窗口回退 NV 后不恢复的问题：源码已修复（UIM 就绪后重新初始化，日志 `[SMS] WMS reinit UIM`），待下一包真机验证。
+- [ ] 下一包（WMS NV 恢复修复 + 选定的 SIM2 号码方案）构建、test-sign 与真机验证。
 - [ ] IMS/VoLTE 语音（不在当前目标内）。

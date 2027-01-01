@@ -8,8 +8,12 @@
   `READ_RECORD`).
 * `SocratesNet.sys` v3.1.5.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
   and implements MBIM SMS CID 1..5; `SUBSCRIBER_READY_STATUS` carries the real SIM MSISDN.
-* Card 1 has been verified on device for MT receive, MO send and MSISDN reporting; card 2
-  MSISDN handling (DMS primary subscription / UIM fallback) is under verification.
+* Card 1 has been verified on device for MT receive, MO send and MSISDN reporting.
+  Card 2 DMS primary binding (sub=1) and the UIM EF_MSISDN fallback both work, but the
+  test SIM2 has two empty EF_MSISDN records (28 bytes each), so it has no stored MSISDN;
+  a Chat-compatible number-display option is pending a user choice.
+* WMS now drops a transient NV-storage fallback and re-initializes for UIM once the UIM
+  is ready again (`[SMS] WMS reinit UIM`); this fix is in the tree awaiting the next test build.
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
 
 ## Live 5G NR SA + IPA v5.5 + Windows 11 ARM64 NDIS 6.30 Adapter (2026-12-16)
