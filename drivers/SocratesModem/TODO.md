@@ -26,7 +26,7 @@
 
 ---
 
-## P3 — 原生短信 SMS（a10 诊断/重初始化验证中）
+## P3 — 原生短信 SMS（a11 强制 SMS over NAS 验证中）
 
 - [x] `SocratesModem.sys`：QMI WMS（service `0x05`）客户端，支持 RAW_SEND / RAW_READ / DELETE / LIST_MESSAGES / MT 通知；WMS 绑定 primary 订阅并等待 UIM 主网关会话就绪。
 - [x] 双卡 MSISDN：QMI DMS `Get MSISDN`（始终绑定 primary 订阅）与 UIM `EF_MSISDN` 兜底读取（`GET_FILE_ATTRIBUTES` + `READ_RECORD`）；`SUBSCRIBER_READY_STATUS` 上报真实号码，日志不打印号码。
@@ -39,8 +39,10 @@
 - [x] 根因修复（a9）：WMS 始终绑定 primary(0) 并等待 `uim_app_state==7` + `uim_gw_pri` 指向活动槽位；UIM 网关/槽位/UIM 状态变化时清除 `sms_inited` 缓存；修正发送重试条件（`modem_qmi_xfer_sync` 对 QMI 失败返回 0，原 `!xfer_ok` 判断导致 0 次重试），对 `qr=1 qe=52/53` 最多 8 次×800ms。
 - [x] WMS 在 UIM 过渡窗口回退 NV 后不恢复的恢复逻辑（a8）；a8 测试未触发该分支（storage 一直为 UIM）。
 - [x] a9 真机（2027-01-02）：**WMS 绑定/门控与重试修复生效**——`PROVISION_GW` 后 `WMS ready storage=UIM sub=0`，`send retry n=1..7` 出现，`qe=52` 消失；但卡1、卡2发送仍全部 `qe=53`（NetworkNotReady），8 次重试后失败。两张卡均已注册（reg=1）、数据已连接、`SMS_CONFIGURATION` 返回 SMSC；用户确认两卡在 Android 可正常发短信且无欠费。a3 成功时未做 UIM `PROVISION_GW`，a9 所有失败均发生在 `PROVISION_GW` 之后。
-- [x] a10 根因修复/诊断：记录 WMS 初始化各步骤（bind / set primary / store max / set routes）结果，`WMS ready` 增加 `bind/pri/routes/treg/nas/rat`；发送遇到 52/53 时先重建整个 WMS client 再重试，并记录 `[SMS] send diag`（treg/NAS/UIM/gw/slot）与 `send reinit ok=...`。
-- [ ] a10 真机验证：查看 WMS 初始化是否有步骤失败、`send reinit` 后是否成功，以及 `treg`/`nas`/`rat`；若仍 53 则根据日志排查 NAS 订阅绑定或 5G SA/SMS over IMS。
-- [ ] 若最终确认与 SIM/运营商或 SMS over IMS 相关，再决定是否扩展方案。
+- [x] a10 真机（2027-01-02 04:39）：WMS 初始化各步骤均成功（bind/pri/routes=ok），每次重试都 `send reinit ok=1`，但 RAW_SEND 仍全部 `qe=53`；`treg=0`（卡1）/查询失败（卡2），而 NAS 已注册在 5G NR（`nas=1/2/1 rat=12`，PS 附着、CS 未附着）。a10 的“WMS 半初始化”假设被排除，问题在 WMS 传输网络未就绪。
+- [x] a11 修复/诊断：`RAW_SEND` 显式加入 TLV 0x13 `SMS on IMS = 0`，强制走 3GPP GW/NAS（LM940 QMI 参考：省略该 TLV 时 WMS 优先使用 IMS）；增加 `Get Primary Client (0x0057)`、`Get Subscription Binding (0x0058)`、`Get Service Ready Status (0x005C)` 的诊断日志（pcli/wbind/sready）。
+- [ ] a11 真机验证：两张卡发送是否出现 `raw send ok`；若仍 53，根据 `sready`/`pcli`/`wbind`/`treg` 判断是 5G NR 短信传输/IMS 限制还是订阅绑定问题。
+- [ ] 关键对照：SIM1 开机后不切卡直接发送；如能锁定 LTE，补测 LTE 下发送。
+- [ ] 若最终确认 5G SA 下必须使用 SMS over IMS，评估是否扩展 IMS 路径（当前目标不含语音 IMS）。
 - [ ] 若仍需内置占位号或新版 SMS App 等替代方案，待明确确认后再加。
 - [ ] IMS/VoLTE 语音（不在当前目标内）。

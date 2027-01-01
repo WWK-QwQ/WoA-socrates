@@ -1,8 +1,8 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.9` / `SocratesNet v3.1.8.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.0` / `SocratesNet v3.1.9.0`)
 
-* `SocratesModem.sys` v1.9 provides a QMI **WMS** (service `0x05`) client and reads the
+* `SocratesModem.sys` v2.0 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
   subscription) with a QMI **UIM EF_MSISDN** fallback (`GET_FILE_ATTRIBUTES` +
   `READ_RECORD`). It also supports optional per-slot registry fallbacks
@@ -11,7 +11,7 @@
   ready and its primary-gw session is mapped to the active slot (the same gate as DMS).
   Cached WMS state is dropped when the UIM gateway mapping, slot or UIM readiness changes.
   RAW_SEND retries QMI `qr=1 qe=52/53` rejections up to 8 times (800ms gap).
-* `SocratesNet.sys` v3.1.8.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
+* `SocratesNet.sys` v3.1.9.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
   and implements MBIM SMS CID 1..5; `SUBSCRIBER_READY_STATUS` carries the real SIM MSISDN.
 * Card 1 has been verified on device for MT receive, MO send and MSISDN reporting.
   Card 2 DMS primary binding (sub=1) and the UIM EF_MSISDN fallback both work, and the
@@ -26,12 +26,23 @@
   but both SIMs still failed every send with `qe=53` (NetworkNotReady). Both cards were
   registered (`reg=1`), data connected, and the modem reported an SMSC. a3 had succeeded
   only on a boot without any UIM provisioning; every failure followed `PROVISION_GW`.
-* a10 adds diagnostics and recovery: WMS init now tracks and logs bind / set-primary /
+* a10 added diagnostics and recovery: WMS init tracks and logs bind / set-primary /
   get-store-max / set-routes results, logs the QMI WMS transport network registration
   status (`0x004A`) and NAS reg/cs/ps/RAT in the ready line, and re-initializes the whole
   WMS client before each 52/53 send retry (`[SMS] send reinit ok=...`). A one-shot
   `[SMS] send diag treg=... nas=... rat=... uim=... gw=... slot=...` line is logged on
-  the first retryable failure. Device verification is pending.
+  the first retryable failure.
+* a10 device test: WMS init steps all succeeded and `send reinit ok=1` on every retry,
+  yet RAW_SEND still returned `qe=53`. The transport registration status was `treg=0`
+  on SIM1 and the query failed on SIM2, while NAS was registered on 5G NR (`rat=12`,
+  `ps_attach=1`, `cs_attach=2` = detached CS). The partial-init hypothesis therefore did
+  not explain the failure: WMS does not consider the SMS transport network ready.
+* a11 forces SMS over NAS by adding RAW_SEND TLV `0x13` (SMS on IMS) = FALSE to every
+  request. The LM940 QMI reference states that omitting this TLV makes WMS prefer IMS
+  whenever possible, while an explicit 0 forces the 3GPP GW/NAS transport; this driver
+  has no IMS stack. a11 also logs WMS Get Primary Client (`0x0057`), Get Subscription
+  Binding (`0x0058`) and Get Service Ready Status (`0x005C`) as `pcli=`, `wbind=` and
+  `sready=` in the ready and send-diag lines. Device verification is pending.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
