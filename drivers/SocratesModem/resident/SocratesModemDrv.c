@@ -368,6 +368,7 @@ typedef struct _SOCRATES_MODEM_CTX {
     int      sms_init_fail_logged;
     LARGE_INTEGER sms_init_retry;
     char     msisdn[SOCRATES_MSISDN_LEN]; /* Real SIM MSISDN; passed to Windows MBIM ready info, never logged */
+    char     fallback_msisdn[2][SOCRATES_MSISDN_LEN]; /* Optional per-slot manual MSISDN (registry; never logged) */
 
     /* QMI DMS per-subscription binding for dual-SIM MSISDN (dual standby) */
     uint32_t dms_sub_target;       /* 1-based physical slot tracked by the DMS state machine */
@@ -4259,6 +4260,76 @@ static int modem_qmi_xfer_sync(
     return ok;
 }
 
+/* Normalize a user-configured MSISDN override: keep digits plus an optional
+ * leading '+', ignore spaces and common separators.  At least three digits
+ * are required.  The value is never logged. */
+static int modem_normalize_msisdn_override(const char *in, char *out, uint32_t out_cap)
+{
+    if (!in || !out || out_cap < 5u) {
+        if (out && out_cap) out[0] = '\0';
+        return 0;
+    }
+    out[0] = '\0';
+    uint32_t w = 0u, digits = 0u;
+    for (uint32_t i = 0u; in[i] != '\0'; ++i) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch >= '0' && ch <= '9') {
+            if (w + 1u >= out_cap) break;
+            out[w++] = (char)ch;
+            digits++;
+        } else if (ch == '+' && w == 0u) {
+            if (w + 1u >= out_cap) break;
+            out[w++] = '+';
+        }
+    }
+    out[w] = '\0';
+    if (digits < 3u) {
+        out[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
+/* Read an optional REG_SZ/REG_EXPAND_SZ MSISDN override from the service's
+ * Parameters key.  Returns 1 only when at least three digits were produced. */
+static int modem_read_reg_msisdn(PCWSTR val_name, char *out, uint32_t out_cap)
+{
+    UNICODE_STRING uk, uv;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hk = NULL;
+    UCHAR kv_buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 256];
+    ULONG rlen = 0u;
+
+    if (out && out_cap) out[0] = '\0';
+    if (!val_name || !out || out_cap < 5u) return 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return 0;
+
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SocratesModem\\Parameters");
+    InitializeObjectAttributes(&oa, &uk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&hk, KEY_READ, &oa))) return 0;
+
+    int ok = 0;
+    RtlInitUnicodeString(&uv, val_name);
+    if (NT_SUCCESS(ZwQueryValueKey(hk, &uv, KeyValuePartialInformation, kv_buf, sizeof(kv_buf), &rlen))) {
+        KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)kv_buf;
+        if ((kv->Type == REG_SZ || kv->Type == REG_EXPAND_SZ) && kv->DataLength >= sizeof(WCHAR)) {
+            const WCHAR *ws = (const WCHAR *)kv->Data;
+            uint32_t chars = (uint32_t)(kv->DataLength / sizeof(WCHAR));
+            char ascii[128];
+            uint32_t n = 0u;
+            for (uint32_t i = 0u; i < chars && n + 1u < sizeof(ascii); ++i) {
+                WCHAR wc = ws[i];
+                if (wc == 0) break;
+                ascii[n++] = (wc < 0x80u) ? (char)wc : ' ';
+            }
+            ascii[n] = '\0';
+            ok = modem_normalize_msisdn_override(ascii, out, out_cap);
+        }
+    }
+    ZwClose(hk);
+    return ok;
+}
+
 static uint32_t modem_read_reg_dword(PCWSTR val_name, uint32_t def_val)
 {
     UNICODE_STRING uk, uv;
@@ -4402,6 +4473,11 @@ static void modem_wwan_fill_state(SOCRATES_MODEM_CTX *c, SOCRATES_WWAN_STATE *st
     st->fw_rev[sizeof(st->fw_rev) - 1u] = '\0';
     memcpy(st->msisdn, c->msisdn, sizeof(st->msisdn) - 1u);
     st->msisdn[sizeof(st->msisdn) - 1u] = '\0';
+    if (st->msisdn[0] == '\0' && c->selected_slot_idx < 2u &&
+        c->fallback_msisdn[c->selected_slot_idx][0] != '\0') {
+        memcpy(st->msisdn, c->fallback_msisdn[c->selected_slot_idx], sizeof(st->msisdn) - 1u);
+        st->msisdn[sizeof(st->msisdn) - 1u] = '\0';
+    }
     st->num_slots = 2u;
     st->active_slot_idx = (c->selected_slot_idx < 2u) ? c->selected_slot_idx : 0u;
     st->slot_present[0] = c->slot_present[0];
@@ -5666,6 +5742,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
         uint32_t saved_slot = modem_read_reg_dword(L"ActiveSlot", 0xFFu);
         c->selected_slot_idx = (saved_slot < 2u) ? saved_slot : 0xFFu;
     }
+    (void)modem_read_reg_msisdn(L"FallbackMsisdn1", c->fallback_msisdn[0], sizeof(c->fallback_msisdn[0]));
+    (void)modem_read_reg_msisdn(L"FallbackMsisdn2", c->fallback_msisdn[1], sizeof(c->fallback_msisdn[1]));
     KeInitializeEvent(&c->ipcc_event, SynchronizationEvent, FALSE);
     KeInitializeEvent(&c->stop_event, NotificationEvent, FALSE);
     KeInitializeEvent(&c->cmd_event, SynchronizationEvent, FALSE);
@@ -5704,7 +5782,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v1.6 SMS+MSISDN+PRIMARYSUB+UIM START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v1.7 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK START ===\r\n");
+    if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
+    if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
     mlog_flush(c);
 
     HANDLE th = NULL;
