@@ -26,7 +26,7 @@
 
 ---
 
-## P3 — 原生短信 SMS（a13 RAT/超时重试验证中）
+## P3 — 原生短信 SMS（a14 IMSDCM/IMSA 验证中）
 
 - [x] `SocratesModem.sys`：QMI WMS（service `0x05`）客户端，支持 RAW_SEND / RAW_READ / DELETE / LIST_MESSAGES / MT 通知；WMS 绑定 primary 订阅并等待 UIM 主网关会话就绪。
 - [x] 双卡 MSISDN：QMI DMS `Get MSISDN`（始终绑定 primary 订阅）与 UIM `EF_MSISDN` 兜底读取（`GET_FILE_ATTRIBUTES` + `READ_RECORD`）；`SUBSCRIBER_READY_STATUS` 上报真实号码，日志不打印号码。
@@ -45,9 +45,12 @@
 - [x] a12 诊断/临时 LTE 路径：新增注册表 DWORD `SmsForceLte`（默认关闭）——WMS 初始化时发送 NAS Set System Selection Preference (0x0033)，Mode Preference TLV 0x11=GSM|UMTS|LTE (0x001C)，Change Duration TLV 0x17=0（until next power cycle，不写 NV）；另查询 NAS Get System Info (0x004D) TLV 0x38/0x3B/0x3D，在 send diag 中记录 `smsdom_lte/gsm/wcdma`。
 - [x] a12 未真机验证：下一轮日志头仍为 v2.0/v3.1.9.0（a11），`SmsForceLte` 未生效；该轮新现象是卡2 切槽后发送 `qr=65535 qe=65535`（RAW_SEND QMI 超时，无响应），且成功日志只有 3 秒轮询缓存 `rat=12`，无法确认成功时是 5G SA 还是 LTE/EN-DC。
 - [x] a13 诊断/健壮性：每次发送前及失败诊断/成功日志前同步查询 NAS Get Serving System (0x0024)，日志新增 `nrat=`/`ratifs=`（如 `12`=5G SA、`8,12`=LTE/EN-DC、`8`=LTE）；RAW_SEND QMI 超时（`qr/qe=65535`）重建 WMS 后重试一次，52/53 仍最多 8 次。
-- [ ] a13 真机验证：确认日志头 `v2.2 ...+NOIMS+LTE START`/`v3.2.1.0`；先在当前网络发一条记录真实 `ratifs` 与 `smsdom_*`；设置 `SmsForceLte=1` 后确认 `[NAS] SmsForceLte test ... ok=1`、Windows 显示 4G（代码 `ratifs=8`），两张卡切槽后各等 20–30 秒再发送/接收；若出现超时看 `[SMS] send timeout` 是否自动重试成功；恢复时删除值并完整重启手机。
-- [ ] 依据 a13 结果决定 5G NR 方案：若 `smsdom_lte=1`（IMS）或 5G 持续 `treg=0`，可能需 IMS 短信或评估 Modem `sms_domain_pref` NV（写 NV 与零 UFS NV 写入原则冲突，需用户同意）；若接受 LTE 路径，可评估自动/可选 LTE 回退。
-- [ ] 若最终确认 5G SA 下必须使用 SMS over IMS，评估是否扩展 IMS 路径（当前目标不含语音 IMS）。
+- [ ] a13 未真机验证（用户转向 IMS 线索；其 RAT/超时修复已并入 a14）。
+- [x] a14 IMSDCM/IMSA 实现（2027-01-02）：注册表 `ImsEnable`（默认 0）；QRTR 公告 0x0302 实例1；处理 PDP_ACTIVATE/DEACTIVATE，按 SM8550 流程用独立 QRTR 客户端建立 embedded WDS IMS 承载（mux 5/6、profile、call type=1、订阅 1/2），回 IP；IMSA 查询（Bind/GetReg/GetSrv）后按“已注册+SMS FULL+服务 RAT 含 NR5G”设置 WMS TLV 0x13=TRUE，否则保持 NAS/FALSE；发送日志加 imsreg/imssms/imsrat/ims。版本 v2.3 / v3.2.2.0；主机仿真测试通过（PDP 激活 + WDS 8 步 + IPv4/IPv6 + 重复/非法 + 去激活 + 超时）。
+- [ ] a14 真机验证：安装 a14 确认 v2.3/v3.2.2.0；先确保蜂窝数据已连接；设置 `ImsEnable=1` 重启服务，确认 `[IMS] announced QMI_IMSDCM service 0x0302 inst=1`；观察是否有 `[IMS] IMSDCM rx/PDP_ACTIVATE`、WDS 各步与 `activation ok`；在 5G 下发送并检查 `[IMS] SMS transport ... sms_on_ims=` 与 `raw send ok ... ims=1`。若始终没有 IMSDCM 请求，下一版需加入 IMSS 启用/触发；若 WDS 步骤失败，按日志修参数/先开数据端口。
+- [ ] a14 真机 LTE 对照（若 5G 仍未通）：设 `SmsForceLte=1`，确认 `[NAS] SmsForceLte test ... ok=1`、Windows 4G（`ratifs=8`），两张卡切槽后各等 20–30 秒发送/接收，检查超时重试；恢复时删除值并完整重启手机。
+- [ ] 依据 a14 结果决定 5G NR 方案：若 Modem 内置 IMS 注册成功且 sms_on_ims=1 可用，则 5G 短信通路成立；若 Modem 不发起 IMS，评估 IMSS（0x12）Set/Get IMS Service Enable Config（0x8F/0x90）与必要的启动触发；若仍不可行，回退到 LTE/SmsForceLte 或评估 Modem `sms_domain_pref` NV（写 NV 与零 UFS NV 写入原则冲突，需单独评估/用户同意）。
+- [ ] 若 a14 的 Modem 内置 IMS 路径不通，评估主机 IMS/SIP 路径（范围较大；当前目标不含语音 IMS）。
   后续线索：LM940 QMI 文档确认 RAW_SEND 省略 TLV 0x13 时 "WMS uses IMS whenever possible"；
   Qualcomm NV 项 `/nv/item_files/modem/mmode/sms_domain_pref`（00=不允许 IMS，01=IMS 优先）
   控制短信域偏好，但写 NV 与项目“零 UFS NV 写入”原则冲突，需单独评估；部分 5G SA 网络只支持
@@ -55,5 +58,6 @@
   Selection Preference (0x0033) TLV 0x11 Mode Preference（u16，LTE=0x10）+ TLV 0x17
   Change Duration 0（until next power cycle）；NAS Get System Info (0x004D) TLV 0x38 LTE
   SMS Domain（0=NoSMS、1=IMS、2=1X、3=3GPP）可用于确认 Modem 当前短信域。
+- [ ] a14 线索：Modem 内置 IMS 需要 AP 发布 QMI_IMSDCM 0x0302 并响应 PDP_ACTIVATE（UniXNU QcomSdx70Baseband 的 `XiguaImsDcmBearer.inc`/`QcomModemWdsSession.h`；Windows 侧见 frost-1256/spacewar-modem 的 `epiimsd`）。iOS 侧 SMS/IMS 还依赖闭源 CommCenter，无法直接移植。
 - [ ] 若仍需内置占位号或新版 SMS App 等替代方案，待明确确认后再加。
 - [ ] IMS/VoLTE 语音（不在当前目标内）。

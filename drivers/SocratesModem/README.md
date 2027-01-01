@@ -1,6 +1,6 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.2` / `SocratesNet v3.2.1.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.3` / `SocratesNet v3.2.2.0`)
 
 * `SocratesModem.sys` v2.1 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
@@ -65,6 +65,18 @@
   (`12`) can be distinguished from LTE/EN-DC (`8,12`) and LTE (`8`), and retries a QMI
   transaction timeout once after a WMS reinit (`[SMS] send timeout ... retrying once`).
   Explicit 52/53 retries keep their 8-attempt budget. Device verification pending.
+* a14 adds the AP-hosted QMI IMS Data Connection Manager (service `0x0302`) and IMSA
+  monitoring so the Snapdragon X70 firmware's own IMS stack can register. It is gated by
+  the registry DWORD `ImsEnable` (default 0). On QRTR HELLO the driver announces service
+  `0x0302` instance 1; when the modem sends `PDP_ACTIVATE`, the driver brings up a
+  dedicated embedded WDS IMS bearer per subscription (mux 5/6, profile from the request,
+  call type embedded) through a separate QRTR client, reports the IPv4/IPv6 address back
+  with the activation indication, and handles deactivate/destroy. On SMS sends it queries
+  IMSA (Bind/GetReg/GetSrv) and sets WMS RAW_SEND TLV `0x13` SMS-on-IMS=TRUE only when
+  IMS is registered, the SMS service is FULL and the serving RAT contains NR5G; otherwise
+  the previous NAS path (and FALSE) is kept. This follows the SM8550 flow in UniXNU's
+  QcomSdx70Baseband (`XiguaImsDcmBearer.inc`) and the Windows spacewar-modem `epiimsd`.
+  Device verification pending; IMS/VoLTE voice remains out of scope.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
