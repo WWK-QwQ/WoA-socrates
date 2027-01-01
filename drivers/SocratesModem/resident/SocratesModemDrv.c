@@ -153,6 +153,10 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
 #define WMS_MSG_GET_SERVICE_READY 0x005Cu
 #define WMS_STORAGE_UIM          0u
 
+#define NAS_SVC_ID               3u
+#define NAS_MSG_SET_SYS_SEL_PREF 0x0033u
+#define NAS_MSG_GET_SYS_INFO     0x004Du
+
 #define WMS_STORAGE_NV           1u
 #define WMS_STORAGE_NONE         0xFFu
 #define WMS_MODE_GW              1u
@@ -378,6 +382,8 @@ typedef struct _SOCRATES_MODEM_CTX {
     int      sms_inited;
     int      sms_init_fail_logged;
     LARGE_INTEGER sms_init_retry;
+    uint32_t sms_force_lte;      /* registry SmsForceLte (diagnostic test only) */
+    uint32_t sms_force_lte_done; /* NAS mode switch already sent */
     char     msisdn[SOCRATES_MSISDN_LEN]; /* Real SIM MSISDN; passed to Windows MBIM ready info, never logged */
     char     fallback_msisdn[2][SOCRATES_MSISDN_LEN]; /* Optional per-slot manual MSISDN (registry; never logged) */
 
@@ -4883,6 +4889,65 @@ static int wms_get_service_ready(SOCRATES_MODEM_CTX *c, uint8_t *status_out, uin
     return 1;
 }
 
+/* Diagnostic only: QMI NAS Set System Selection Preference (0x0033) with
+ * Mode Preference TLV 0x11 (u16: GSM|UMTS|LTE, no 5GNR) and Change Duration
+ * TLV 0x17 = 0 (until next power cycle; not written to NV).  Triggered only
+ * when the registry DWORD SmsForceLte is set, for an LTE SMS control test. */
+static int nas_force_lte_mode(SOCRATES_MODEM_CTX *c, uint8_t *rx,
+                              uint16_t *qr_out, uint16_t *qe_out)
+{
+    uint8_t tlvs[16];
+    uint16_t mode = 0x001Cu; /* GSM (1<<2) | UMTS (1<<3) | LTE (1<<4) */
+    uint8_t duration = 0u;   /* until next power cycle */
+    uint32_t tlen = 0u, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    if (qr_out) *qr_out = qr;
+    if (qe_out) *qe_out = qe;
+    if (!c || !rx) return 0;
+    tlen = wwan_tlv_add(tlvs, tlen, 0x11u, &mode, 2u);
+    tlen = wwan_tlv_add(tlvs, tlen, 0x17u, &duration, 1u);
+    int ok = modem_qmi_xfer_sync(c, NAS_SVC_ID, NAS_MSG_SET_SYS_SEL_PREF, tlvs, tlen, rx, &rlen,
+                                 5000u, &qr, &qe);
+    if (qr_out) *qr_out = qr;
+    if (qe_out) *qe_out = qe;
+    return ok && qr == 0u && qe == 0u;
+}
+
+/* Diagnostic only: QMI NAS Get System Info (0x004D) SMS domain TLVs.
+ * TLV 0x38 = LTE SMS domain, 0x3B = GSM, 0x3D = WCDMA; values:
+ * 0=no SMS support, 1=SMS over IMS, 2=SMS over 1X, 3=SMS over 3GPP/NAS. */
+static int nas_get_sms_domain(SOCRATES_MODEM_CTX *c, uint8_t *lte_out, uint8_t *gsm_out,
+                              uint8_t *wcdma_out, uint8_t *rx)
+{
+    uint32_t rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    if (lte_out) *lte_out = 0xFFu;
+    if (gsm_out) *gsm_out = 0xFFu;
+    if (wcdma_out) *wcdma_out = 0xFFu;
+    if (!c || !rx) return 0;
+    int ok = modem_qmi_xfer_sync(c, NAS_SVC_ID, NAS_MSG_GET_SYS_INFO, NULL, 0u, rx, &rlen,
+                                 2000u, &qr, &qe);
+    if (!ok || qr != 0u || qe != 0u) return 0;
+    uint16_t l = 0u;
+    const uint8_t *p;
+    p = radio_qmi_find_tlv(rx, rlen, 0x38u, &l);
+    if (p && l >= 1u && lte_out) {
+        uint32_t v = (l >= 4u) ? le32(p) : (uint32_t)p[0];
+        *lte_out = (v <= 0xFFu) ? (uint8_t)v : 0xFEu;
+    }
+    p = radio_qmi_find_tlv(rx, rlen, 0x3Bu, &l);
+    if (p && l >= 1u && gsm_out) {
+        uint32_t v = (l >= 4u) ? le32(p) : (uint32_t)p[0];
+        *gsm_out = (v <= 0xFFu) ? (uint8_t)v : 0xFEu;
+    }
+    p = radio_qmi_find_tlv(rx, rlen, 0x3Du, &l);
+    if (p && l >= 1u && wcdma_out) {
+        uint32_t v = (l >= 4u) ? le32(p) : (uint32_t)p[0];
+        *wcdma_out = (v <= 0xFFu) ? (uint8_t)v : 0xFEu;
+    }
+    return 1;
+}
+
 static int wms_get_store_max_size(SOCRATES_MODEM_CTX *c, uint32_t storage,
                                   uint32_t *max_out, uint32_t *free_out, int *has_free,
                                   uint8_t *rx)
@@ -5164,6 +5229,15 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
 
     c->sms_inited = 1;
     c->sms_init_retry.QuadPart = 0;
+    if (c->sms_force_lte && !c->sms_force_lte_done) {
+        uint16_t lqr = 0xffffu, lqe = 0xffffu;
+        int lte_ok = nas_force_lte_mode(c, rx, &lqr, &lqe);
+        mlog_str(c, "[NAS] SmsForceLte test qr="); mlog_u32(c, lqr);
+        mlog_str(c, " qe="); mlog_u32(c, lqe);
+        mlog_str(c, " ok="); mlog_u32(c, lte_ok ? 1u : 0u);
+        mlog_str(c, "\r\n");
+        if (lte_ok) c->sms_force_lte_done = 1;
+    }
     (void)wms_get_transport_reg_status(c, &treg, rx);
     (void)wms_get_primary_client(c, &pcli, rx);
     (void)wms_get_subscription_binding(c, &wbind, rx);
@@ -5393,10 +5467,12 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             diag_logged = 1;
             uint8_t treg = 0xFFu;
             uint8_t sready = 0xFFu, pcli = 0xFFu, wbind = 0xFFu;
+            uint8_t lte_dom = 0xFFu, gsm_dom = 0xFFu, wcdma_dom = 0xFFu;
             (void)wms_get_transport_reg_status(c, &treg, rx);
             (void)wms_get_service_ready(c, &sready, rx);
             (void)wms_get_primary_client(c, &pcli, rx);
             (void)wms_get_subscription_binding(c, &wbind, rx);
+            (void)nas_get_sms_domain(c, &lte_dom, &gsm_dom, &wcdma_dom, rx);
             mlog_str(c, "[SMS] send diag treg=");
             if (treg == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, treg);
             mlog_str(c, " nas="); mlog_u32(c, c->status.nas_reg_state);
@@ -5412,6 +5488,12 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             if (pcli == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, pcli);
             mlog_str(c, " wbind=");
             if (wbind == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, wbind);
+            mlog_str(c, " smsdom_lte=");
+            if (lte_dom == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, lte_dom);
+            mlog_str(c, " smsdom_gsm=");
+            if (gsm_dom == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, gsm_dom);
+            mlog_str(c, " smsdom_wcdma=");
+            if (wcdma_dom == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, wcdma_dom);
             mlog_str(c, "\r\n");
         }
         mlog_str(c, "[SMS] send retry n="); mlog_u32(c, attempt + 1u);
@@ -5956,6 +6038,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
         uint32_t saved_slot = modem_read_reg_dword(L"ActiveSlot", 0xFFu);
         c->selected_slot_idx = (saved_slot < 2u) ? saved_slot : 0xFFu;
     }
+    c->sms_force_lte = modem_read_reg_dword(L"SmsForceLte", 0u);
     (void)modem_read_reg_msisdn(L"FallbackMsisdn1", c->fallback_msisdn[0], sizeof(c->fallback_msisdn[0]));
     (void)modem_read_reg_msisdn(L"FallbackMsisdn2", c->fallback_msisdn[1], sizeof(c->fallback_msisdn[1]));
     KeInitializeEvent(&c->ipcc_event, SynchronizationEvent, FALSE);
@@ -5996,9 +6079,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v2.0 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v2.1 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE START ===\r\n");
     if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
     if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
+    if (c->sms_force_lte) mlog_str(c, "[NAS] SmsForceLte=1: force LTE SMS test (until next power cycle)\r\n");
     mlog_flush(c);
 
     HANDLE th = NULL;
