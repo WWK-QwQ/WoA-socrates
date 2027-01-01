@@ -196,6 +196,90 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
 #define MODEM_WMS_SEND_RETRY_MS  800u
 
 /* ============================================================================
+ * QMI IMSDCM (0x0302) / IMSA (0x0021) / WDS IMS bearer.
+ *
+ * The Snapdragon X70 modem runs its own IMS stack.  To let it register, the
+ * AP must publish the IMS Data Connection Manager service (0x0302) and bring
+ * up a dedicated embedded WDS PDN for the IMS APN when the modem sends
+ * PDP_ACTIVATE.  WMS can then send SMS over IMS (TLV 0x13 = TRUE) once IMSA
+ * reports the IMS registration and the SMS service as ready.  The QMI layouts
+ * used here follow the SM8550 implementation in UniXNU's QcomSdx70Baseband
+ * (XiguaImsDcmBearer.inc / QcomModemWdsSession.h), whose IMSI/DCM flow is the
+ * closest match to this device.  Everything is off unless the registry DWORD
+ * ImsEnable is nonzero.
+ * ========================================================================== */
+#define IMSDCM_SVC_ID            0x0302u
+#define IMSA_SVC_ID              0x21u
+#define PORT_IMSDCM              7u
+#define PORT_IMSWDS              8u
+#define IMSDCM_MAX_SESSIONS      2u
+#define IMSDCM_MAX_APN           100u
+#define IMSDCM_MAX_IP_ASCII      40u
+
+#define IMSDCM_MSG_ACTIVATE      0x0020u
+#define IMSDCM_MSG_DEACTIVATE    0x0021u
+#define IMSDCM_MSG_GET_IP        0x0022u
+#define IMSDCM_MSG_LINK_ADDR     0x0023u
+#define IMSDCM_MSG_ADDR_CHANGE   0x0024u
+#define IMSDCM_MSG_DEACT_IND     0x0025u
+#define IMSDCM_MSG_REG_APP       0x002Eu
+#define IMSDCM_MSG_WLAN_TZ       0x0032u
+#define IMSDCM_MSG_DESTROY       0x0033u
+#define IMSDCM_MSG_SVC_ENABLE    0x0034u
+
+#define IMSDCM_WDS_START         0x0020u
+#define IMSDCM_WDS_STOP          0x0021u
+#define IMSDCM_WDS_STATUS        0x0022u
+#define IMSDCM_WDS_RUNTIME       0x002Du
+#define IMSDCM_WDS_FAMILY        0x004Du
+#define IMSDCM_WDS_BIND_MUX      0x00A2u
+#define IMSDCM_WDS_BIND_SUB      0x00AFu
+#define IMSDCM_WDS_GET_SUB       0x00B0u
+
+#define IMSA_MSG_GET_REG         0x0020u
+#define IMSA_MSG_GET_SRV         0x0021u
+#define IMSA_MSG_BIND_SUB        0x0033u
+
+enum {
+    IMSDCM_STATE_IDLE = 0,
+    IMSDCM_STATE_MUX,
+    IMSDCM_STATE_BIND,
+    IMSDCM_STATE_GET_SUB,
+    IMSDCM_STATE_FAMILY,
+    IMSDCM_STATE_CHECK,
+    IMSDCM_STATE_START,
+    IMSDCM_STATE_CONNECTED,
+    IMSDCM_STATE_READ,
+    IMSDCM_STATE_ACTIVE,
+    IMSDCM_STATE_STOP
+};
+
+typedef struct {
+    int      used;
+    uint8_t  slot;            /* 0 = primary, 1 = secondary (pdp_id = slot + 1) */
+    uint8_t  pdp_id;
+    uint8_t  ip_family;       /* 4 or 6 */
+    uint8_t  profile;
+    uint8_t  state;           /* IMSDCM_STATE_* */
+    uint8_t  connection;      /* last WDS connection status */
+    uint8_t  ip_ascii_len;
+    uint8_t  indicated;       /* activation indication sent */
+    uint8_t  stopping;        /* deactivate requested */
+    char     apn[IMSDCM_MAX_APN + 1u];
+    char     ip_ascii[IMSDCM_MAX_IP_ASCII + 1u];
+    uint32_t sequence;
+    uint32_t instance;
+    uint32_t requester_node;
+    uint32_t requester_port;
+    uint32_t handle;          /* WDS packet handle */
+    uint16_t last_qmi_error;
+    uint16_t failure;
+    uint16_t pending_txn;
+    uint16_t pending_msg;
+    LARGE_INTEGER deadline;
+} SOCRATES_IMS_SESSION;
+
+/* ============================================================================
  * Minimal ring log -> C:\Users\Public\socrates_modem_drv.log
  * ========================================================================== */
 #define MLOG_CAP 32768u
@@ -388,6 +472,16 @@ typedef struct _SOCRATES_MODEM_CTX {
     LARGE_INTEGER sms_init_retry;
     uint32_t sms_force_lte;      /* registry SmsForceLte (diagnostic test only) */
     uint32_t sms_force_lte_done; /* NAS mode switch already sent */
+    /* IMS: AP-hosted IMSDCM service, WDS IMS bearer and IMSA state (ImsEnable) */
+    uint32_t ims_enable;
+    uint32_t ims_announced;
+    volatile LONG ims_active_sub;   /* 0/1 active IMS subscription, -1 none */
+    uint32_t wds_node;
+    uint32_t wds_port;
+    uint32_t imsa_node;
+    uint32_t imsa_port;
+    uint16_t ims_txn;
+    SOCRATES_IMS_SESSION ims_sess[IMSDCM_MAX_SESSIONS];
     char     msisdn[SOCRATES_MSISDN_LEN]; /* Real SIM MSISDN; passed to Windows MBIM ready info, never logged */
     char     fallback_msisdn[2][SOCRATES_MSISDN_LEN]; /* Optional per-slot manual MSISDN (registry; never logged) */
 
@@ -2200,6 +2294,690 @@ static void nas_store_serving_unlocked(SOCRATES_MODEM_CTX *c, const radio_nas_se
     else if (c->status.dms_op_mode == 0u && c->status.state < 2u) c->status.state = 1u;
 }
 
+/* ============================================================================
+ * IMSDCM (QMI 0x0302) AP server, IMS WDS bearer and IMS registration state.
+ * ========================================================================== */
+static uint32_t ims_tlv_add(uint8_t *buf, uint32_t off, uint8_t type, const void *val, uint16_t len)
+{
+    buf[off] = type;
+    buf[off + 1u] = (uint8_t)(len & 0xffu);
+    buf[off + 2u] = (uint8_t)(len >> 8);
+    if (len > 0u && val) memcpy(buf + off + 3u, val, len);
+    return off + 3u + (uint32_t)len;
+}
+
+static void ims_qmi_send(SOCRATES_MODEM_CTX *c, uint8_t flags, uint16_t txn, uint16_t msg,
+                         const uint8_t *tlvs, uint32_t tlen, uint32_t node, uint32_t port)
+{
+    uint8_t pkt[7u + 384u];
+    if (!c || tlen > 384u) return;
+    pkt[0] = flags;
+    put16(pkt + 1u, txn);
+    put16(pkt + 3u, msg);
+    put16(pkt + 5u, tlen);
+    if (tlen > 0u && tlvs) memcpy(pkt + 7u, tlvs, tlen);
+    (void)qrtr_emit(c, QRTR_TYPE_DATA, PORT_IMSDCM, node, port, pkt, 7u + tlen);
+}
+
+static uint32_t ims_result_tlv(uint8_t *tlvs, uint16_t result, uint16_t error)
+{
+    uint8_t rc[4];
+    put16(rc, result);
+    put16(rc + 2u, error);
+    return ims_tlv_add(tlvs, 0u, 0x02u, rc, 4u);
+}
+
+static void ims_send_result(SOCRATES_MODEM_CTX *c, uint32_t node, uint32_t port,
+                            uint16_t txn, uint16_t msg, uint16_t result, uint16_t error)
+{
+    uint8_t tlvs[8];
+    uint32_t n = ims_result_tlv(tlvs, result, error);
+    ims_qmi_send(c, RADIO_QMI_CTL_RESP, txn, msg, tlvs, n, node, port);
+}
+
+static uint32_t ims_append_dec(char *out, uint32_t cap, uint32_t pos, uint32_t v)
+{
+    char tmp[12];
+    uint32_t n = 0u;
+    if (v == 0u) tmp[n++] = '0';
+    while (v != 0u) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    if (pos + n + 1u > cap) return 0u;
+    for (uint32_t i = n; i > 0u; --i) out[pos++] = tmp[i - 1u];
+    return pos;
+}
+
+static uint32_t ims_append_hex16(char *out, uint32_t cap, uint32_t pos, uint16_t v)
+{
+    char tmp[4];
+    uint32_t n = 0u;
+    if (v == 0u) tmp[n++] = '0';
+    while (v != 0u) {
+        uint32_t d = (uint32_t)(v & 0xfu);
+        tmp[n++] = (char)(d < 10u ? ('0' + d) : ('a' + d - 10u));
+        v = (uint16_t)(v >> 4);
+    }
+    if (pos + n + 1u > cap) return 0u;
+    for (uint32_t i = n; i > 0u; --i) out[pos++] = tmp[i - 1u];
+    return pos;
+}
+
+static uint32_t ims_format_ipv4(char *out, uint32_t cap, const uint8_t *ip)
+{
+    uint32_t pos = 0u;
+    if (!out || !ip || cap < 8u) return 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (i > 0u) {
+            if (pos + 2u > cap) return 0u;
+            out[pos++] = '.';
+        }
+        pos = ims_append_dec(out, cap, pos, ip[i]);
+        if (pos == 0u) return 0u;
+    }
+    if (pos + 1u > cap) return 0u;
+    out[pos] = '\0';
+    return pos;
+}
+
+static uint32_t ims_format_ipv6(char *out, uint32_t cap, const uint8_t *ip)
+{
+    uint32_t pos = 0u;
+    if (!out || !ip || cap < 40u) return 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        uint16_t g = (uint16_t)(((uint16_t)ip[i * 2u] << 8) | ip[i * 2u + 1u]);
+        if (i > 0u) {
+            if (pos + 2u > cap) return 0u;
+            out[pos++] = ':';
+        }
+        pos = ims_append_hex16(out, cap, pos, g);
+        if (pos == 0u) return 0u;
+    }
+    if (pos + 1u > cap) return 0u;
+    out[pos] = '\0';
+    return pos;
+}
+
+static const char *ims_state_name(uint8_t state)
+{
+    switch (state) {
+    case IMSDCM_STATE_MUX: return "BIND_MUX";
+    case IMSDCM_STATE_BIND: return "BIND_SUB";
+    case IMSDCM_STATE_GET_SUB: return "GET_SUB";
+    case IMSDCM_STATE_FAMILY: return "SET_FAMILY";
+    case IMSDCM_STATE_CHECK: return "STATUS_PRE";
+    case IMSDCM_STATE_START: return "START";
+    case IMSDCM_STATE_CONNECTED: return "STATUS_CONN";
+    case IMSDCM_STATE_READ: return "READ_SETTINGS";
+    case IMSDCM_STATE_ACTIVE: return "ACTIVE";
+    case IMSDCM_STATE_STOP: return "STOP";
+    default: return "?";
+    }
+}
+
+static const char *ims_msg_name(uint16_t msg)
+{
+    switch (msg) {
+    case IMSDCM_MSG_ACTIVATE: return "PDP_ACTIVATE";
+    case IMSDCM_MSG_DEACTIVATE: return "PDP_DEACTIVATE";
+    case IMSDCM_MSG_GET_IP: return "GET_IP";
+    case IMSDCM_MSG_LINK_ADDR: return "LINK_ADDR";
+    case IMSDCM_MSG_REG_APP: return "REGISTER_APP_STATE";
+    case IMSDCM_MSG_WLAN_TZ: return "WLAN_TZ";
+    case IMSDCM_MSG_DESTROY: return "SUB_DESTROY_INSTANCE";
+    case IMSDCM_MSG_SVC_ENABLE: return "SERVICE_ENABLE_STATUS";
+    default: return "UNKNOWN";
+    }
+}
+
+static void ims_update_active_sub(SOCRATES_MODEM_CTX *c)
+{
+    LONG sub = -1;
+    if (c->selected_slot_idx < 2u) {
+        SOCRATES_IMS_SESSION *s = &c->ims_sess[c->selected_slot_idx];
+        if (s->used && !s->stopping) sub = (LONG)c->selected_slot_idx;
+    }
+    if (sub < 0) {
+        for (uint32_t i = 0u; i < IMSDCM_MAX_SESSIONS; ++i) {
+            if (c->ims_sess[i].used && !c->ims_sess[i].stopping) { sub = (LONG)i; break; }
+        }
+    }
+    InterlockedExchange(&c->ims_active_sub, sub);
+}
+
+static void ims_release_session(SOCRATES_MODEM_CTX *c, SOCRATES_IMS_SESSION *s)
+{
+    if (!c || !s) return;
+    memset(s, 0, sizeof(*s));
+    ims_update_active_sub(c);
+}
+
+static void ims_send_activate_rsp(SOCRATES_MODEM_CTX *c, SOCRATES_IMS_SESSION *s,
+                                   uint16_t txn, int ok, uint16_t error)
+{
+    uint8_t tlvs[40];
+    uint32_t n = ims_result_tlv(tlvs, ok ? 0u : 1u, error);
+    if (ok) {
+        uint8_t pdp = s->pdp_id;
+        uint32_t seq = s->sequence, inst = s->instance;
+        n = ims_tlv_add(tlvs, n, 0x10u, &pdp, 1u);
+        n = ims_tlv_add(tlvs, n, 0x11u, &seq, 4u);
+        n = ims_tlv_add(tlvs, n, 0x12u, &inst, 4u);
+    }
+    ims_qmi_send(c, RADIO_QMI_CTL_RESP, txn, IMSDCM_MSG_ACTIVATE, tlvs, n,
+                 s->requester_node, s->requester_port);
+}
+
+static void ims_send_activate_ind(SOCRATES_MODEM_CTX *c, SOCRATES_IMS_SESSION *s, uint16_t failure)
+{
+    uint8_t tlvs[128];
+    uint8_t pdp = s->pdp_id;
+    uint32_t seq = s->sequence, inst = s->instance;
+    uint32_t n = ims_result_tlv(tlvs, failure ? 1u : 0u, failure);
+    n = ims_tlv_add(tlvs, n, 0x01u, &pdp, 1u);
+    n = ims_tlv_add(tlvs, n, 0x10u, &seq, 4u);
+    if (failure == 0u && s->ip_ascii_len > 0u && s->ip_ascii_len <= IMSDCM_MAX_IP_ASCII) {
+        uint8_t ip[5u + IMSDCM_MAX_IP_ASCII];
+        put32(ip, (s->ip_family == 6u) ? 1u : 0u);
+        ip[4] = s->ip_ascii_len;
+        memcpy(ip + 5u, s->ip_ascii, s->ip_ascii_len);
+        n = ims_tlv_add(tlvs, n, 0x11u, ip, (uint16_t)(5u + s->ip_ascii_len));
+    }
+    n = ims_tlv_add(tlvs, n, 0x12u, &inst, 4u);
+    ims_qmi_send(c, 0x04u, (uint16_t)pdp, IMSDCM_MSG_ACTIVATE, tlvs, n,
+                 s->requester_node, s->requester_port);
+}
+
+static void ims_abort_session(SOCRATES_MODEM_CTX *c, SOCRATES_IMS_SESSION *s, uint16_t failure)
+{
+    if (!c || !s || !s->used) return;
+    s->failure = failure;
+    s->pending_msg = 0u;
+    s->pending_txn = 0u;
+    if (!s->indicated && !s->stopping) {
+        s->indicated = 1u;
+        ims_send_activate_ind(c, s, failure);
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " activation failed err="); mlog_u32(c, failure);
+        mlog_str(c, " qe="); mlog_u32(c, s->last_qmi_error);
+        mlog_str(c, "\r\n");
+    } else if (s->stopping) {
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " session aborted during deactivate\r\n");
+    }
+    ims_release_session(c, s);
+    mlog_flush(c);
+}
+
+static int ims_wds_send(SOCRATES_MODEM_CTX *c, SOCRATES_IMS_SESSION *s, uint16_t msg,
+                        const uint8_t *tlvs, uint32_t tlen, uint32_t timeout_ms)
+{
+    uint8_t req[7u + 128u];
+    uint16_t txn;
+    LARGE_INTEGER now;
+    if (!c || !s || !s->used || c->wds_port == 0u || tlen > 120u) return 0;
+    txn = (uint16_t)(c->ims_txn + 1u);
+    if (txn == 0u) txn = 1u;
+    c->ims_txn = txn;
+    req[0] = RADIO_QMI_CTL_REQ;
+    put16(req + 1u, txn);
+    put16(req + 3u, msg);
+    put16(req + 5u, tlen);
+    if (tlen > 0u && tlvs) memcpy(req + 7u, tlvs, tlen);
+    KeQuerySystemTimePrecise(&now);
+    s->pending_txn = txn;
+    s->pending_msg = msg;
+    s->deadline.QuadPart = now.QuadPart + (LONGLONG)timeout_ms * 10000LL;
+    int ok = qrtr_emit(c, QRTR_TYPE_DATA, PORT_IMSWDS, c->wds_node, c->wds_port, req, 7u + tlen);
+    if (!ok) {
+        s->pending_txn = 0u;
+        s->pending_msg = 0u;
+        return 0;
+    }
+    mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+    mlog_str(c, " WDS tx "); mlog_str(c, ims_state_name(s->state));
+    mlog_str(c, " txn="); mlog_u32(c, txn);
+    mlog_str(c, "\r\n");
+    return 1;
+}
+
+static int ims_wds_step(SOCRATES_MODEM_CTX *c, SOCRATES_IMS_SESSION *s)
+{
+    uint8_t tlvs[48];
+    uint32_t n = 0u;
+    uint16_t msg = 0u;
+    uint32_t timeout_ms = 8000u;
+    if (!c || !s || !s->used) return 0;
+    switch (s->state) {
+    case IMSDCM_STATE_MUX: {
+        uint8_t ep[8];
+        uint8_t mux = (uint8_t)(5u + s->slot);
+        put32(ep, 4u);
+        put32(ep + 4u, 1u);
+        n = ims_tlv_add(tlvs, n, 0x10u, ep, 8u);
+        n = ims_tlv_add(tlvs, n, 0x11u, &mux, 1u);
+        msg = IMSDCM_WDS_BIND_MUX;
+        break;
+    }
+    case IMSDCM_STATE_BIND: {
+        uint32_t sub = s->slot + 1u;
+        n = ims_tlv_add(tlvs, n, 0x01u, &sub, 4u);
+        msg = IMSDCM_WDS_BIND_SUB;
+        break;
+    }
+    case IMSDCM_STATE_GET_SUB:
+        msg = IMSDCM_WDS_GET_SUB;
+        break;
+    case IMSDCM_STATE_FAMILY: {
+        uint8_t fam = s->ip_family;
+        n = ims_tlv_add(tlvs, n, 0x01u, &fam, 1u);
+        msg = IMSDCM_WDS_FAMILY;
+        break;
+    }
+    case IMSDCM_STATE_CHECK:
+        msg = IMSDCM_WDS_STATUS;
+        break;
+    case IMSDCM_STATE_START: {
+        uint8_t fam = s->ip_family, tech = 1u, prof = s->profile, ct = 1u;
+        n = ims_tlv_add(tlvs, n, 0x19u, &fam, 1u);
+        n = ims_tlv_add(tlvs, n, 0x30u, &tech, 1u);
+        n = ims_tlv_add(tlvs, n, 0x31u, &prof, 1u);
+        n = ims_tlv_add(tlvs, n, 0x35u, &ct, 1u);
+        msg = IMSDCM_WDS_START;
+        timeout_ms = 60000u;
+        break;
+    }
+    case IMSDCM_STATE_CONNECTED:
+        msg = IMSDCM_WDS_STATUS;
+        break;
+    case IMSDCM_STATE_READ: {
+        uint32_t mask = 0xA310u;
+        n = ims_tlv_add(tlvs, n, 0x10u, &mask, 4u);
+        msg = IMSDCM_WDS_RUNTIME;
+        break;
+    }
+    case IMSDCM_STATE_STOP: {
+        uint32_t handle = s->handle;
+        n = ims_tlv_add(tlvs, n, 0x01u, &handle, 4u);
+        msg = IMSDCM_WDS_STOP;
+        timeout_ms = 5000u;
+        break;
+    }
+    default:
+        return 0;
+    }
+    if (msg == 0u) return 0;
+    return ims_wds_send(c, s, msg, tlvs, n, timeout_ms);
+}
+
+static void ims_wds_rx(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint32_t src_port,
+                       const uint8_t *data, uint32_t size)
+{
+    radio_qmi_header hdr;
+    SOCRATES_IMS_SESSION *s = NULL;
+    if (!c || !data || c->wds_port == 0u) return;
+    if (src_node != c->wds_node || src_port != c->wds_port) return;
+    if (!radio_qmi_parse_header(data, size, &hdr)) return;
+    if (hdr.ctl_flags != RADIO_QMI_CTL_RESP) {
+        if (hdr.ctl_flags == 0x04u) {
+            mlog_str(c, "[IMS] WDS indication msg="); mlog_u32(c, hdr.msg_id);
+            mlog_str(c, " len="); mlog_u32(c, size); mlog_str(c, "\r\n");
+        }
+        return;
+    }
+    for (uint32_t i = 0u; i < IMSDCM_MAX_SESSIONS; ++i) {
+        if (c->ims_sess[i].used && c->ims_sess[i].pending_msg == hdr.msg_id &&
+            c->ims_sess[i].pending_txn == hdr.txn_id) {
+            s = &c->ims_sess[i];
+            break;
+        }
+    }
+    if (!s) {
+        mlog_str(c, "[IMS] WDS unmatched response msg="); mlog_u32(c, hdr.msg_id);
+        mlog_str(c, " txn="); mlog_u32(c, hdr.txn_id); mlog_str(c, "\r\n");
+        return;
+    }
+    s->pending_msg = 0u;
+    s->pending_txn = 0u;
+    if (!hdr.has_result || hdr.qmi_result != 0u || hdr.qmi_error != 0u) {
+        s->last_qmi_error = hdr.qmi_error;
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " WDS error at "); mlog_str(c, ims_state_name(s->state));
+        mlog_str(c, " qr="); mlog_u32(c, hdr.qmi_result);
+        mlog_str(c, " qe="); mlog_u32(c, hdr.qmi_error);
+        if (hdr.msg_id == IMSDCM_WDS_START) {
+            uint16_t l = 0u;
+            const uint8_t *p = radio_qmi_find_tlv(data, size, 0x11u, &l);
+            if (p && l >= 4u) {
+                mlog_str(c, " vcer="); mlog_u32(c, le16(p));
+                mlog_str(c, "/"); mlog_u32(c, le16(p + 2u));
+            }
+        }
+        mlog_str(c, "\r\n");
+        if (s->state == IMSDCM_STATE_STOP || s->stopping) ims_release_session(c, s);
+        else ims_abort_session(c, s, 14u);
+        return;
+    }
+
+    int fail = 0;
+    switch (s->state) {
+    case IMSDCM_STATE_MUX:
+        s->state = IMSDCM_STATE_BIND;
+        break;
+    case IMSDCM_STATE_BIND:
+        s->state = IMSDCM_STATE_GET_SUB;
+        break;
+    case IMSDCM_STATE_GET_SUB: {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(data, size, 0x10u, &l);
+        if (!p || l < 4u || le32(p) != (uint32_t)(s->slot + 1u)) fail = 1;
+        else s->state = IMSDCM_STATE_FAMILY;
+        break;
+    }
+    case IMSDCM_STATE_FAMILY:
+        s->state = IMSDCM_STATE_CHECK;
+        break;
+    case IMSDCM_STATE_CHECK: {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(data, size, 0x01u, &l);
+        if (!p || l < 1u || p[0] != 1u) fail = 1;
+        else { s->connection = p[0]; s->state = IMSDCM_STATE_START; }
+        break;
+    }
+    case IMSDCM_STATE_START: {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(data, size, 0x01u, &l);
+        if (!p || l < 4u || le32(p) == 0u || le32(p) == 0xFFFFFFFFu) fail = 1;
+        else { s->handle = le32(p); s->connection = 0u; s->state = IMSDCM_STATE_CONNECTED; }
+        break;
+    }
+    case IMSDCM_STATE_CONNECTED: {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(data, size, 0x01u, &l);
+        if (!p || l < 1u || p[0] != 2u) fail = 1;
+        else { s->connection = p[0]; s->state = IMSDCM_STATE_READ; }
+        break;
+    }
+    case IMSDCM_STATE_READ: {
+        uint16_t l = 0u;
+        uint32_t fam = (uint32_t)s->ip_family;
+        const uint8_t *pf = radio_qmi_find_tlv(data, size, 0x2Bu, &l);
+        if (pf && l >= 1u) fam = pf[0];
+        if (fam == 4u) {
+            const uint8_t *p = radio_qmi_find_tlv(data, size, 0x1Eu, &l);
+            uint32_t len = (p && l >= 4u) ? ims_format_ipv4(s->ip_ascii, sizeof(s->ip_ascii), p) : 0u;
+            if (len == 0u) fail = 1;
+            else { s->ip_family = 4u; s->ip_ascii_len = (uint8_t)len; s->state = IMSDCM_STATE_ACTIVE; }
+        } else if (fam == 6u) {
+            const uint8_t *p = radio_qmi_find_tlv(data, size, 0x25u, &l);
+            uint32_t len = (p && l >= 17u) ? ims_format_ipv6(s->ip_ascii, sizeof(s->ip_ascii), p) : 0u;
+            if (len == 0u) fail = 1;
+            else { s->ip_family = 6u; s->ip_ascii_len = (uint8_t)len; s->state = IMSDCM_STATE_ACTIVE; }
+        } else {
+            fail = 1;
+        }
+        break;
+    }
+    case IMSDCM_STATE_STOP:
+        s->handle = 0u;
+        s->connection = 0u;
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " WDS stopped\r\n");
+        ims_release_session(c, s);
+        return;
+    default:
+        fail = 1;
+        break;
+    }
+    if (fail) {
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " WDS invalid response at "); mlog_str(c, ims_state_name(s->state));
+        mlog_str(c, "\r\n");
+        if (s->stopping || s->state == IMSDCM_STATE_STOP) ims_release_session(c, s);
+        else ims_abort_session(c, s, 14u);
+        return;
+    }
+    if (s->state == IMSDCM_STATE_ACTIVE) {
+        if (s->stopping) {
+            if (s->handle != 0u) {
+                s->state = IMSDCM_STATE_STOP;
+                if (!ims_wds_step(c, s)) ims_release_session(c, s);
+            } else {
+                ims_release_session(c, s);
+            }
+            return;
+        }
+        s->indicated = 1u;
+        ims_send_activate_ind(c, s, 0u);
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " activation ok ip="); mlog_str(c, s->ip_ascii);
+        mlog_str(c, " family="); mlog_u32(c, s->ip_family);
+        mlog_str(c, " handle="); mlog_u32(c, s->handle);
+        mlog_str(c, "\r\n");
+        ims_update_active_sub(c);
+        mlog_flush(c);
+        return;
+    }
+    if (s->stopping) {
+        if (s->handle != 0u) {
+            s->state = IMSDCM_STATE_STOP;
+            if (!ims_wds_step(c, s)) ims_release_session(c, s);
+        } else {
+            ims_release_session(c, s);
+        }
+        return;
+    }
+    if (!ims_wds_step(c, s)) {
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " failed to queue "); mlog_str(c, ims_state_name(s->state));
+        mlog_str(c, "\r\n");
+        ims_abort_session(c, s, 14u);
+    }
+}
+
+static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint32_t src_port,
+                                  const uint8_t *data, uint32_t size)
+{
+    radio_qmi_header hdr;
+    if (!c || !data || !c->ims_enable) return;
+    if (!radio_qmi_parse_header(data, size, &hdr)) return;
+    if (hdr.ctl_flags != RADIO_QMI_CTL_REQ) {
+        mlog_str(c, "[IMS] IMSDCM non-request flags="); mlog_u32(c, hdr.ctl_flags);
+        mlog_str(c, " msg="); mlog_u32(c, hdr.msg_id); mlog_str(c, "\r\n");
+        return;
+    }
+    mlog_str(c, "[IMS] IMSDCM rx "); mlog_str(c, ims_msg_name(hdr.msg_id));
+    mlog_str(c, " txn="); mlog_u32(c, hdr.txn_id);
+    mlog_str(c, " len="); mlog_u32(c, size); mlog_str(c, "\r\n");
+
+    if (hdr.msg_id == IMSDCM_MSG_ACTIVATE) {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(data, size, 0x01u, &l);
+        if (!p || l < 17u) {
+            ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 17u);
+            return;
+        }
+        uint8_t apn_len = p[0];
+        if (apn_len > IMSDCM_MAX_APN || l < (uint32_t)(1u + apn_len + 16u)) {
+            ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 17u);
+            return;
+        }
+        const uint8_t *apn = p + 1u;
+        uint32_t apn_type = le32(p + 1u + apn_len);
+        uint32_t rat = le32(p + 1u + apn_len + 4u);
+        uint32_t fam = le32(p + 1u + apn_len + 8u);
+        uint32_t profile = le32(p + 1u + apn_len + 12u);
+        uint32_t seq = 0u, sub = 0u, sim_slot = 0u, inst = 1u;
+        int have_seq = 0, have_sub = 0, have_slot = 0, have_inst = 0;
+        p = radio_qmi_find_tlv(data, size, 0x10u, &l);
+        if (p && l >= 4u) { seq = le32(p); have_seq = 1; }
+        p = radio_qmi_find_tlv(data, size, 0x11u, &l);
+        if (p && l >= 4u) { sub = le32(p); have_sub = 1; }
+        p = radio_qmi_find_tlv(data, size, 0x12u, &l);
+        if (p && l >= 4u) { sim_slot = le32(p); have_slot = 1; }
+        p = radio_qmi_find_tlv(data, size, 0x13u, &l);
+        if (p && l >= 4u) { inst = le32(p); have_inst = 1; }
+
+        char apn_text[IMSDCM_MAX_APN + 1u];
+        memcpy(apn_text, apn, apn_len);
+        apn_text[apn_len] = '\0';
+        mlog_str(c, "[IMS] PDP_ACTIVATE apn="); mlog_str(c, apn_text);
+        mlog_str(c, " type="); mlog_u32(c, apn_type);
+        mlog_str(c, " rat="); mlog_u32(c, rat);
+        mlog_str(c, " fam="); mlog_u32(c, fam);
+        mlog_str(c, " prof="); mlog_u32(c, profile);
+        mlog_str(c, " seq="); mlog_u32(c, seq);
+        mlog_str(c, " sub="); mlog_u32(c, sub);
+        mlog_str(c, " slot="); mlog_u32(c, sim_slot);
+        mlog_str(c, " inst="); mlog_u32(c, inst);
+        mlog_str(c, " opt="); mlog_u32(c, (uint32_t)(have_seq | (have_sub << 1) | (have_slot << 2) | (have_inst << 3)));
+        mlog_str(c, "\r\n");
+
+        if (profile == 0u || profile > 254u || fam > 1u ||
+            (have_sub && sub > 1u) || (have_slot && sim_slot != sub + 1u) ||
+            (have_inst && (inst < 1u || inst > 3u))) {
+            ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 94u);
+            return;
+        }
+        if (sub >= IMSDCM_MAX_SESSIONS) {
+            ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 48u);
+            return;
+        }
+        SOCRATES_IMS_SESSION *s = &c->ims_sess[sub];
+        if (s->used) {
+            int same = !s->stopping && s->sequence == seq && s->instance == inst &&
+                       s->profile == (uint8_t)profile && s->ip_family == (fam ? 6u : 4u) &&
+                       s->requester_node == src_node && s->requester_port == src_port;
+            if (same) {
+                ims_send_activate_rsp(c, s, hdr.txn_id, 1, 0u);
+                mlog_str(c, "[IMS] duplicate activation slot="); mlog_u32(c, sub);
+                mlog_str(c, "\r\n");
+            } else {
+                ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 23u);
+                mlog_str(c, "[IMS] activation busy slot="); mlog_u32(c, sub);
+                mlog_str(c, " stopping="); mlog_u32(c, s->stopping);
+                mlog_str(c, "\r\n");
+            }
+            mlog_flush(c);
+            return;
+        }
+        memset(s, 0, sizeof(*s));
+        s->used = 1;
+        s->slot = (uint8_t)sub;
+        s->pdp_id = (uint8_t)(sub + 1u);
+        s->ip_family = fam ? 6u : 4u;
+        s->profile = (uint8_t)profile;
+        s->sequence = seq;
+        s->instance = inst;
+        s->requester_node = src_node;
+        s->requester_port = src_port;
+        s->state = IMSDCM_STATE_MUX;
+        memcpy(s->apn, apn, apn_len);
+        s->apn[apn_len] = '\0';
+        ims_send_activate_rsp(c, s, hdr.txn_id, 1, 0u);
+        ims_update_active_sub(c);
+        mlog_str(c, "[IMS] activation accepted slot="); mlog_u32(c, sub);
+        mlog_str(c, " pdp_id="); mlog_u32(c, s->pdp_id);
+        mlog_str(c, " mux="); mlog_u32(c, 5u + sub);
+        mlog_str(c, "\r\n");
+        mlog_flush(c);
+        if (!ims_wds_step(c, s)) ims_abort_session(c, s, 13u);
+        return;
+    }
+
+    if (hdr.msg_id == IMSDCM_MSG_DEACTIVATE) {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(data, size, 0x01u, &l);
+        if (!p || l < 1u || p[0] < 1u || p[0] > IMSDCM_MAX_SESSIONS) {
+            ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 48u);
+            return;
+        }
+        uint8_t pdp_id = p[0];
+        SOCRATES_IMS_SESSION *s = &c->ims_sess[pdp_id - 1u];
+        if (!s->used || s->requester_node != src_node || s->requester_port != src_port) {
+            ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 48u);
+            return;
+        }
+        p = radio_qmi_find_tlv(data, size, 0x10u, &l);
+        if (p && l >= 4u && le32(p) != s->instance) {
+            ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 48u);
+            return;
+        }
+        {
+            uint8_t tlvs[24];
+            uint32_t n = ims_result_tlv(tlvs, 0u, 0u);
+            uint8_t pdp = s->pdp_id;
+            uint32_t inst = s->instance;
+            n = ims_tlv_add(tlvs, n, 0x10u, &pdp, 1u);
+            n = ims_tlv_add(tlvs, n, 0x11u, &inst, 4u);
+            ims_qmi_send(c, RADIO_QMI_CTL_RESP, hdr.txn_id, IMSDCM_MSG_DEACTIVATE, tlvs, n,
+                         src_node, src_port);
+        }
+        s->stopping = 1u;
+        ims_update_active_sub(c);
+        mlog_str(c, "[IMS] PDP_DEACTIVATE pdp_id="); mlog_u32(c, pdp_id);
+        mlog_str(c, " pending="); mlog_u32(c, s->pending_msg);
+        mlog_str(c, "\r\n");
+        mlog_flush(c);
+        if (s->pending_msg != 0u) return;
+        if (s->handle != 0u) {
+            s->state = IMSDCM_STATE_STOP;
+            if (!ims_wds_step(c, s)) ims_release_session(c, s);
+        } else {
+            ims_release_session(c, s);
+        }
+        return;
+    }
+
+    if (hdr.msg_id == IMSDCM_MSG_DESTROY) {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(data, size, 0x01u, &l);
+        uint32_t inst = (p && l >= 4u) ? le32(p) : 0u;
+        for (uint32_t i = 0u; i < IMSDCM_MAX_SESSIONS; ++i) {
+            SOCRATES_IMS_SESSION *s = &c->ims_sess[i];
+            if (!s->used || (inst != 0u && s->instance != inst)) continue;
+            s->stopping = 1u;
+            if (s->pending_msg != 0u) continue;
+            if (s->handle != 0u) {
+                s->state = IMSDCM_STATE_STOP;
+                if (!ims_wds_step(c, s)) ims_release_session(c, s);
+            } else {
+                ims_release_session(c, s);
+            }
+        }
+        ims_update_active_sub(c);
+        ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 0u, 0u);
+        return;
+    }
+
+    /* Other IMSDCM control messages are informational for this driver. */
+    ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 0u, 0u);
+}
+
+static void imsdcm_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
+{
+    if (!c || !now || !c->ims_enable) return;
+    for (uint32_t i = 0u; i < IMSDCM_MAX_SESSIONS; ++i) {
+        SOCRATES_IMS_SESSION *s = &c->ims_sess[i];
+        if (!s->used || s->pending_msg == 0u) continue;
+        if (now->QuadPart < s->deadline.QuadPart) continue;
+        mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+        mlog_str(c, " WDS timeout at "); mlog_str(c, ims_state_name(s->state));
+        mlog_str(c, "\r\n");
+        s->pending_msg = 0u;
+        s->pending_txn = 0u;
+        if (s->state == IMSDCM_STATE_STOP || s->stopping) ims_release_session(c, s);
+        else ims_abort_session(c, s, 14u);
+    }
+}
+
+static int ims_any_pending(SOCRATES_MODEM_CTX *c)
+{
+    if (!c) return 0;
+    for (uint32_t i = 0u; i < IMSDCM_MAX_SESSIONS; ++i) {
+        if (c->ims_sess[i].used && c->ims_sess[i].pending_msg != 0u) return 1;
+    }
+    return 0;
+}
+
 static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const uint8_t *data, uint32_t len)
 {
     radio_qmi_header hdr;
@@ -3017,6 +3795,10 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
             handle_ipa_srv_qmi(c, src_node, src_port, data, size);
         } else if (dst_port == PORT_IPA_CLI) {
             handle_ipa_cli_qmi(c, data, size);
+        } else if (dst_port == PORT_IMSDCM) {
+            imsdcm_handle_request(c, src_node, src_port, data, size);
+        } else if (dst_port == PORT_IMSWDS) {
+            ims_wds_rx(c, src_node, src_port, data, size);
         } else if (dst_port == PORT_QMI_USER) {
             if (c->xfer_pending && size >= 7u && data[0] == RADIO_QMI_CTL_RESP &&
                 le16(data + 1u) == c->xfer_expect_txn && le16(data + 3u) == c->xfer_expect_msg) {
@@ -3055,6 +3837,13 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
         qrtr_announce_local(c, 14u, 1u, PORT_RMTFS);
         qrtr_announce_local(c, 4096u, 1u, PORT_TFTP_MPSS);
         qrtr_announce_local(c, 0x40u, 0x101u, PORT_SERVLOC);
+        if (c->ims_enable) {
+            qrtr_announce_local(c, IMSDCM_SVC_ID, 1u, PORT_IMSDCM);
+            if (!c->ims_announced) {
+                c->ims_announced = 1u;
+                mlog_str(c, "[IMS] announced QMI_IMSDCM service 0x0302 inst=1\r\n");
+            }
+        }
         mlog_str(c, "[QRTR] HELLO + announced RMTFS/TFTP/SERVLOC\r\n");
     } else if (type == QRTR_TYPE_NEW_LOOKUP && size >= QRTR_CTRL_BYTES) {
         uint32_t svc = le32(data + 4);
@@ -3062,6 +3851,7 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
         else if (svc == 4096u) qrtr_announce_local(c, 4096u, 1u, PORT_TFTP_MPSS);
         else if (svc == 0x40u) qrtr_announce_local(c, 0x40u, 0x101u, PORT_SERVLOC);
         else if (svc == 0x31u && c->ipa && c->ipa->qmi_srv_announced) qrtr_announce_local(c, 0x31u, 0x101u, PORT_IPA_SRV);
+        else if (svc == IMSDCM_SVC_ID && c->ims_enable) qrtr_announce_local(c, IMSDCM_SVC_ID, 1u, PORT_IMSDCM);
     } else if (type == QRTR_TYPE_NEW_SERVER && size >= QRTR_CTRL_BYTES) {
         uint32_t svc = le32(data + 4), ins = le32(data + 8), nd = le32(data + 12), pt = le32(data + 16);
         if (svc || ins || nd || pt) {
@@ -3078,7 +3868,16 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
             if (svc == 2u)  { c->core_svc_mask |= (1u << 0); c->dms_node = nd; c->dms_port = pt; }
             if (svc == 3u)  { c->core_svc_mask |= (1u << 1); c->nas_node = nd; c->nas_port = pt; }
             if (svc == 11u) { c->core_svc_mask |= (1u << 2); c->uim_node = nd; c->uim_port = pt; }
-            if (svc == 1u)  c->core_svc_mask |= (1u << 3);
+            if (svc == 1u)  {
+                c->core_svc_mask |= (1u << 3);
+                if (c->wds_node != nd || c->wds_port != pt) {
+                    c->wds_node = nd;
+                    c->wds_port = pt;
+                    mlog_str(c, "[IMS] WDS service found node/port=");
+                    mlog_u32(c, nd); mlog_str(c, "/"); mlog_u32(c, pt);
+                    mlog_str(c, "\r\n");
+                }
+            }
             if (svc == 9u)  c->core_svc_mask |= (1u << 4);
             if (svc == 16u) c->core_svc_mask |= (1u << 5);
             if (svc == 49u) c->core_svc_mask |= (1u << 6);
@@ -3091,6 +3890,13 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
                     mlog_str(c, "\r\n");
                     mlog_flush(c);
                 }
+            }
+            if (svc == IMSA_SVC_ID && (c->imsa_node != nd || c->imsa_port != pt)) {
+                c->imsa_node = nd;
+                c->imsa_port = pt;
+                mlog_str(c, "[IMS] IMSA service found node/port=");
+                mlog_u32(c, nd); mlog_str(c, "/"); mlog_u32(c, pt);
+                mlog_str(c, "\r\n");
             }
         }
     }
@@ -3706,6 +4512,7 @@ restart_mpss:;
             c->status.mpss_svcs_count = c->svc_count;
             c->status.core_svc_mask = c->core_svc_mask;
             KeReleaseSpinLock(&c->status_lock, irql);
+            imsdcm_tick(c, &now);
             if (((now.QuadPart - last_flush.QuadPart) / 10000LL) >= 2000) {
                 last_flush = now;
                 mlog_flush(c);
@@ -3716,8 +4523,9 @@ restart_mpss:;
         if (ipa_did_work) continue;
         if (c->active && glink_rx_avail(c) >= 8u) continue;
         LARGE_INTEGER timeout;
-        timeout.QuadPart = (c->ipa && c->ipa->gsi_ready) ? (-1LL * 10000LL) :
-                           ((!c->active) ? (-10LL * 10000LL) : (-100LL * 10000LL));
+        if (c->ims_enable && ims_any_pending(c)) timeout.QuadPart = -100LL * 10000LL;
+        else timeout.QuadPart = (c->ipa && c->ipa->gsi_ready) ? (-1LL * 10000LL) :
+                                ((!c->active) ? (-10LL * 10000LL) : (-100LL * 10000LL));
         (void)KeWaitForMultipleObjects(3u, wait_objs, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
     }
 
@@ -3734,6 +4542,10 @@ restart_mpss:;
         c->dms_node = 0; c->dms_port = 0; c->nas_node = 0; c->nas_port = 0;
         c->uim_node = 0; c->uim_port = 0; c->usim_prov_sent = 0; c->online_sent = 0;
         c->wms_node = 0; c->wms_port = 0; c->sms_inited = 0; c->sms_init_fail_logged = 0; c->sms_init_retry.QuadPart = 0;
+        c->ims_announced = 0u; c->wds_node = 0u; c->wds_port = 0u;
+        c->imsa_node = 0u; c->imsa_port = 0u; c->ims_txn = 0u;
+        InterlockedExchange(&c->ims_active_sub, -1);
+        memset(c->ims_sess, 0, sizeof(c->ims_sess));
         {
             KIRQL wms_irql;
             KeAcquireSpinLock(&c->wms_ind_lock, &wms_irql);
@@ -4984,6 +5796,44 @@ static int nas_query_serving_sync(SOCRATES_MODEM_CTX *c, uint8_t *rx)
     return 1;
 }
 
+/* Query IMSA for the IMS registration state and SMS-over-IMS readiness.
+ * Outputs stay 0xFF when the service is absent or a query fails. */
+static void imsa_query_sms(SOCRATES_MODEM_CTX *c, uint32_t sub,
+                           uint32_t *reg_out, uint32_t *sms_out, uint32_t *rat_out,
+                           uint8_t *rx)
+{
+    uint8_t tlvs[16];
+    uint32_t tlen = 0u, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+    if (reg_out) *reg_out = 0xFFu;
+    if (sms_out) *sms_out = 0xFFu;
+    if (rat_out) *rat_out = 0xFFu;
+    if (!c || !rx || !c->imsa_port) return;
+
+    tlen = wwan_tlv_add(tlvs, 0u, 0x10u, &sub, 4u);
+    if (!modem_qmi_xfer_sync(c, IMSA_SVC_ID, IMSA_MSG_BIND_SUB, tlvs, tlen, rx, &rlen,
+                             2000u, &qr, &qe) || qr != 0u || qe != 0u) {
+        mlog_str(c, "[IMS] IMSA bind sub="); mlog_u32(c, sub);
+        mlog_str(c, " failed qr="); mlog_u32(c, qr);
+        mlog_str(c, " qe="); mlog_u32(c, qe); mlog_str(c, "\r\n");
+        return;
+    }
+    if (modem_qmi_xfer_sync(c, IMSA_SVC_ID, IMSA_MSG_GET_REG, NULL, 0u, rx, &rlen,
+                            2000u, &qr, &qe) && qr == 0u && qe == 0u && reg_out) {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x12u, &l);
+        if (p && l >= 4u) *reg_out = le32(p);
+    }
+    if (modem_qmi_xfer_sync(c, IMSA_SVC_ID, IMSA_MSG_GET_SRV, NULL, 0u, rx, &rlen,
+                            2000u, &qr, &qe) && qr == 0u && qe == 0u) {
+        uint16_t l = 0u;
+        const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x10u, &l);
+        if (p && l >= 4u && sms_out) *sms_out = le32(p);
+        p = radio_qmi_find_tlv(rx, rlen, 0x13u, &l);
+        if (p && l >= 4u && rat_out) *rat_out = le32(p);
+    }
+}
+
 static int wms_get_store_max_size(SOCRATES_MODEM_CTX *c, uint32_t storage,
                                   uint32_t *max_out, uint32_t *free_out, int *has_free,
                                   uint8_t *rx)
@@ -5471,6 +6321,8 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     uint8_t raw[3u + SOCRATES_SMS_MAX_PDU];
     uint32_t tlen, rlen = 0u;
     uint16_t qr = 0xffffu, qe = 0xffffu;
+    uint8_t sms_on_ims = 0u;
+    uint32_t imsreg = 0xFFu, imssms = 0xFFu, imsrat = 0xFFu;
 
     x->MessageReference = 0u;
     if (x->Format != SOCRATES_SMS_FORMAT_PDU || x->PduLen == 0u ||
@@ -5485,16 +6337,38 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
         x->Status = SOCRATES_SMS_STATUS_NOTREADY;
         return;
     }
+    if (c->ims_enable) {
+        LONG active = InterlockedCompareExchange(&c->ims_active_sub, 0, 0);
+        uint32_t sub = (active >= 0 && active < 2) ? (uint32_t)active :
+                       ((c->selected_slot_idx < 2u) ? c->selected_slot_idx : 0u);
+        uint32_t nr = 0u;
+        for (uint32_t i = 0u; i < c->nas_nifs && i < 4u; ++i) {
+            if (c->nas_rats[i] == 12u) nr = 1u;
+        }
+        if (c->status.nas_rat == 12u) nr = 1u;
+        imsa_query_sms(c, sub, &imsreg, &imssms, &imsrat, rx);
+        if (imsreg == 2u && imssms == 2u && nr) sms_on_ims = 1u;
+        mlog_str(c, "[IMS] SMS transport sub="); mlog_u32(c, sub);
+        mlog_str(c, " reg=");
+        if (imsreg == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imsreg);
+        mlog_str(c, " sms=");
+        if (imssms == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imssms);
+        mlog_str(c, " rat=");
+        if (imsrat == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imsrat);
+        mlog_str(c, " nr="); mlog_u32(c, nr);
+        mlog_str(c, " sms_on_ims="); mlog_u32(c, sms_on_ims);
+        mlog_str(c, "\r\n"); mlog_flush(c);
+    }
     raw[0] = WMS_FORMAT_GW_PP;
     put16(raw + 1u, x->PduLen);
     memcpy(raw + 3u, x->Pdu, x->PduLen);
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, raw, (uint16_t)(3u + x->PduLen));
     {
-        /* QMI WMS "SMS on IMS" (TLV 0x13).  The LM940 QMI reference states
-         * that omitting this TLV makes WMS prefer IMS whenever possible, while
-         * an explicit FALSE (0) forces the 3GPP GW/NAS transport.  This driver
-         * has no IMS stack, so force SMS over NAS. */
-        uint8_t sms_on_ims = 0u;
+        /* QMI WMS "SMS on IMS" (TLV 0x13).  Explicit FALSE forces the 3GPP
+         * GW/NAS transport; TRUE tells WMS to use the modem's IMS transport.
+         * With ImsEnable, TRUE is used only when IMSA reports IMS registered
+         * and SMS service ready while the serving RAT includes NR5G; LTE keeps
+         * using the proven NAS path. */
         tlen = wwan_tlv_add(tlvs, tlen, 0x13u, &sms_on_ims, 1u);
     }
     int sent = 0;
@@ -5569,6 +6443,13 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             if (gsm_dom == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, gsm_dom);
             mlog_str(c, " smsdom_wcdma=");
             if (wcdma_dom == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, wcdma_dom);
+            mlog_str(c, " imsreg=");
+            if (imsreg == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imsreg);
+            mlog_str(c, " imssms=");
+            if (imssms == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imssms);
+            mlog_str(c, " imsrat=");
+            if (imsrat == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imsrat);
+            mlog_str(c, " ims="); mlog_u32(c, sms_on_ims);
             mlog_str(c, "\r\n");
         }
         if (is_timeout) {
@@ -5599,6 +6480,7 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     mlog_str(c, "[SMS] raw send ok len="); mlog_u32(c, x->PduLen);
     mlog_str(c, " ref="); mlog_u32(c, x->MessageReference);
     wms_log_rat(c);
+    mlog_str(c, " ims="); mlog_u32(c, sms_on_ims);
     mlog_str(c, "\r\n"); mlog_flush(c);
 }
 
@@ -6123,6 +7005,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
         c->selected_slot_idx = (saved_slot < 2u) ? saved_slot : 0xFFu;
     }
     c->sms_force_lte = modem_read_reg_dword(L"SmsForceLte", 0u);
+    c->ims_enable = modem_read_reg_dword(L"ImsEnable", 0u);
+    InterlockedExchange(&c->ims_active_sub, -1);
     (void)modem_read_reg_msisdn(L"FallbackMsisdn1", c->fallback_msisdn[0], sizeof(c->fallback_msisdn[0]));
     (void)modem_read_reg_msisdn(L"FallbackMsisdn2", c->fallback_msisdn[1], sizeof(c->fallback_msisdn[1]));
     KeInitializeEvent(&c->ipcc_event, SynchronizationEvent, FALSE);
@@ -6163,10 +7047,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v2.2 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v2.3 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE+IMS START ===\r\n");
     if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
     if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
     if (c->sms_force_lte) mlog_str(c, "[NAS] SmsForceLte=1: force LTE SMS test (until next power cycle)\r\n");
+    if (c->ims_enable) mlog_str(c, "[IMS] ImsEnable=1: AP-hosted QMI_IMSDCM 0x0302 enabled\r\n");
     mlog_flush(c);
 
     HANDLE th = NULL;
