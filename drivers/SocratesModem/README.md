@@ -1,8 +1,8 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.8` / `SocratesNet v3.1.7.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.9` / `SocratesNet v3.1.8.0`)
 
-* `SocratesModem.sys` v1.8 provides a QMI **WMS** (service `0x05`) client and reads the
+* `SocratesModem.sys` v1.9 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
   subscription) with a QMI **UIM EF_MSISDN** fallback (`GET_FILE_ATTRIBUTES` +
   `READ_RECORD`). It also supports optional per-slot registry fallbacks
@@ -11,7 +11,7 @@
   ready and its primary-gw session is mapped to the active slot (the same gate as DMS).
   Cached WMS state is dropped when the UIM gateway mapping, slot or UIM readiness changes.
   RAW_SEND retries QMI `qr=1 qe=52/53` rejections up to 8 times (800ms gap).
-* `SocratesNet.sys` v3.1.7.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
+* `SocratesNet.sys` v3.1.8.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
   and implements MBIM SMS CID 1..5; `SUBSCRIBER_READY_STATUS` carries the real SIM MSISDN.
 * Card 1 has been verified on device for MT receive, MO send and MSISDN reporting.
   Card 2 DMS primary binding (sub=1) and the UIM EF_MSISDN fallback both work, and the
@@ -20,8 +20,18 @@
 * a8 device test: `FallbackMsisdn2` worked (Windows reported 1 telephone number and Chat
   issued SMS_SEND), but sending failed with QMI `[SMS] send failed qr=1 qe=52` on SIM2 and
   `qe=53` after switching back to card1, with no retry lines; WMS had initialized with
-  `sub=1` before `PROVISION_GW slot=2`. a9 fixes the WMS binding/gate and the retry
-  condition; device verification is pending.
+  `sub=1` before `PROVISION_GW slot=2`.
+* a9 device test: the WMS binding/gate fix worked (`WMS ready ... sub=0` after
+  `PROVISION_GW`; no more `qe=52`) and the 8×800ms retry loop ran (`send retry n=1..7`),
+  but both SIMs still failed every send with `qe=53` (NetworkNotReady). Both cards were
+  registered (`reg=1`), data connected, and the modem reported an SMSC. a3 had succeeded
+  only on a boot without any UIM provisioning; every failure followed `PROVISION_GW`.
+* a10 adds diagnostics and recovery: WMS init now tracks and logs bind / set-primary /
+  get-store-max / set-routes results, logs the QMI WMS transport network registration
+  status (`0x004A`) and NAS reg/cs/ps/RAT in the ready line, and re-initializes the whole
+  WMS client before each 52/53 send retry (`[SMS] send reinit ok=...`). A one-shot
+  `[SMS] send diag treg=... nas=... rat=... uim=... gw=... slot=...` line is logged on
+  the first retryable failure. Device verification is pending.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.

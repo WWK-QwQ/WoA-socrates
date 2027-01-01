@@ -26,7 +26,7 @@
 
 ---
 
-## P3 — 原生短信 SMS（a9 发送修复验证中）
+## P3 — 原生短信 SMS（a10 诊断/重初始化验证中）
 
 - [x] `SocratesModem.sys`：QMI WMS（service `0x05`）客户端，支持 RAW_SEND / RAW_READ / DELETE / LIST_MESSAGES / MT 通知；WMS 绑定 primary 订阅并等待 UIM 主网关会话就绪。
 - [x] 双卡 MSISDN：QMI DMS `Get MSISDN`（始终绑定 primary 订阅）与 UIM `EF_MSISDN` 兜底读取（`GET_FILE_ATTRIBUTES` + `READ_RECORD`）；`SUBSCRIBER_READY_STATUS` 上报真实号码，日志不打印号码。
@@ -38,7 +38,9 @@
 - [x] a8 真机（2027-01-02）：`FallbackMsisdn2` 生效（卡2电话号码位数 1，Chat 可写并两次发起 `SMS_SEND`）；但卡2发送两次均 `[SMS] send failed qr=1 qe=52`，切回卡1一次 `qe=53`，日志中没有 `send retry`。还发现 WMS 在 `[UIM] PROVISION_GW slot=2` 之前以 `sub=1` 初始化，以及一次 `SMS_READ result=22`（当时 storage=UIM，并非 NV 回退）。
 - [x] 根因修复（a9）：WMS 始终绑定 primary(0) 并等待 `uim_app_state==7` + `uim_gw_pri` 指向活动槽位；UIM 网关/槽位/UIM 状态变化时清除 `sms_inited` 缓存；修正发送重试条件（`modem_qmi_xfer_sync` 对 QMI 失败返回 0，原 `!xfer_ok` 判断导致 0 次重试），对 `qr=1 qe=52/53` 最多 8 次×800ms。
 - [x] WMS 在 UIM 过渡窗口回退 NV 后不恢复的恢复逻辑（a8）；a8 测试未触发该分支（storage 一直为 UIM）。
-- [ ] a9 真机验证：`[SMS] WMS ready ... sub=0` 出现在 `PROVISION_GW` 之后；`send retry` 日志出现；卡2与卡1发送/接收短信成功（待真机）。
-- [ ] 若 a9 重试 8 次后仍 `qe=52/53`：确认 SIM2 在 Android/其他手机上能否发送短信（运营商/SIM 短信能力），并继续排查。
+- [x] a9 真机（2027-01-02）：**WMS 绑定/门控与重试修复生效**——`PROVISION_GW` 后 `WMS ready storage=UIM sub=0`，`send retry n=1..7` 出现，`qe=52` 消失；但卡1、卡2发送仍全部 `qe=53`（NetworkNotReady），8 次重试后失败。两张卡均已注册（reg=1）、数据已连接、`SMS_CONFIGURATION` 返回 SMSC；用户确认两卡在 Android 可正常发短信且无欠费。a3 成功时未做 UIM `PROVISION_GW`，a9 所有失败均发生在 `PROVISION_GW` 之后。
+- [x] a10 根因修复/诊断：记录 WMS 初始化各步骤（bind / set primary / store max / set routes）结果，`WMS ready` 增加 `bind/pri/routes/treg/nas/rat`；发送遇到 52/53 时先重建整个 WMS client 再重试，并记录 `[SMS] send diag`（treg/NAS/UIM/gw/slot）与 `send reinit ok=...`。
+- [ ] a10 真机验证：查看 WMS 初始化是否有步骤失败、`send reinit` 后是否成功，以及 `treg`/`nas`/`rat`；若仍 53 则根据日志排查 NAS 订阅绑定或 5G SA/SMS over IMS。
+- [ ] 若最终确认与 SIM/运营商或 SMS over IMS 相关，再决定是否扩展方案。
 - [ ] 若仍需内置占位号或新版 SMS App 等替代方案，待明确确认后再加。
 - [ ] IMS/VoLTE 语音（不在当前目标内）。
