@@ -1,6 +1,6 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.1` / `SocratesNet v3.2.0.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.2` / `SocratesNet v3.2.1.0`)
 
 * `SocratesModem.sys` v2.1 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
@@ -54,7 +54,17 @@
   (`0x0033`) with Mode Preference TLV `0x11` = GSM|UMTS|LTE (`0x001C`) and Change Duration
   TLV `0x17` = 0 (until next power cycle; no NV write). It also queries NAS Get System Info
   (`0x004D`) TLVs `0x38/0x3B/0x3D` and logs `smsdom_lte/gsm/wcdma` (0=no SMS, 1=IMS, 2=1X,
-  3=3GPP) in the send-diag line. Device verification is pending.
+  3=3GPP) in the send-diag line. Device verification is pending (the next device log still
+  showed v2.0/v3.1.9.0, so a12 was not active).
+* a13 responds to the latest a11 device logs: card 2 failed right after a slot switch with
+  `qr=65535 qe=65535` (RAW_SEND QMI transaction timeout, no modem response), which the old
+  retry policy did not retry; and the old success log only carried the 3-second RAT poll
+  cache (`rat=12`), so the RAT at the successful send could not be proven. a13 adds a
+  synchronous NAS Get Serving System (`0x0024`) refresh before each send and before the
+  diag/success log, logs `nrat=` and `ratifs=` (full radio-interface list) so 5G NR SA
+  (`12`) can be distinguished from LTE/EN-DC (`8,12`) and LTE (`8`), and retries a QMI
+  transaction timeout once after a WMS reinit (`[SMS] send timeout ... retrying once`).
+  Explicit 52/53 retries keep their 8-attempt budget. Device verification pending.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.

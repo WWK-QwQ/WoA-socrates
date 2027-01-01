@@ -24,7 +24,7 @@
 | **UEFI / ACPI** | `UEFI-socrates-v0.7-safe8g-windows.img`（通用默认）<br>`UEFI-socrates-v0.7-12g-experimental-windows.img`（实验性 12G） | ✅ 可用 | 本套 v0.7 UEFI 在 `socrates` 上使用 FD 内静态内存表：`safe8g` 兼容所有 8G/12G/16G 机型与各版本底包；鉴于官方系统已停更，另提供**实验性 12G 镜像**（**仅限 12G/16G 机型且要求已更新至官方最新停更底包**，实测 Windows 识别 12.0 GB / 约 10.51 GiB 可用；8 GB 机型严禁使用）。同步提供双启动 FD 与 `tools/patch-uefi-memmap.py` |
 | **GPU / 显示** | `Adreno740 v2.19.26.8` (D3D11/D3D12/GL/Vulkan/OpenCL) | ✅ 可用 | 1440×3200 120Hz OLED、MPO3 直接翻转、UBWC 4.0、FurMark 实测 **80 → 103 FPS (+28.8%)**；内置 `TOPAZGPU_NR_SOCRATES_FOD_HBM (0x10F0)` **原厂 1000-nit 硬件局部 HBM (LHBM)**（修复亮屏后首次按压偶发全屏黑屏）、**OLED 平滑亮度渐变**，并新增 12 组 **DPU9 QSEED4 零拷贝硬件缩放分辨率**（含与安卓 FHD+ 同款的 20:9 等比例 `2400×1080` / `1080×2400` 及 `2560×1440`、`1920×1080`、`1280×720` 等，兼容独占全屏游戏与软件）；已补齐 `freedreno_icd.{aarch64,x86}.json` 与原生 D3D11/Turnip 串流修复 |
 | **视频编解码** | `QcomIris.sys v2.7.0.0` + `WinQcomIrisMft.dll` | ✅ 可用 | SM8550 Iris v3 VPU（`ACPI\SHNG0008`），1080p120 HEVC Level 6.1 硬件编码：阶段 A 去拷贝/64B 字拷贝/WC DMA 实测 **3.02 ms（331 FPS）**，阶段 B Adreno740→VPU30 硬件零拷贝实测 **2.29 ms（437 FPS）**；安装脚本自动注册 64/32 位 COM MFT |
-| **5G 蜂窝基带** | `SocratesModem.sys` + `SocratesNet.sys v3.2.0.0` (MBBCx 1.0) | ✅ 可用 | 原生 Windows 11 **5G** 图标、5G NR SA/LTE、双卡切换与 `ActiveSlot` 持久化、免切卡双槽零 PII 运营商识别、CMCC/CUCC 稳定重连、IPA v5.5 零拷贝、100% 内存 RMTFS/TFTP（**零 UFS NV 写入**）、**原生短信（MBIM SMS / QMI WMS；卡1 在 4G 下已实机验证收发与真实 MSISDN 读取，5G NR 短信传输待解决）**、支持注册表 `FallbackMsisdn1/2` 手动 MSISDN 回退与 `SmsForceLte` 可逆 LTE 测试开关（默认关闭）；独立仓库：[SM8550-WoA-Modem](https://github.com/Huajidows/SM8550-WoA-Modem) |
+| **5G 蜂窝基带** | `SocratesModem.sys` + `SocratesNet.sys v3.2.1.0` (MBBCx 1.0) | ✅ 可用 | 原生 Windows 11 **5G** 图标、5G NR SA/LTE、双卡切换与 `ActiveSlot` 持久化、免切卡双槽零 PII 运营商识别、CMCC/CUCC 稳定重连、IPA v5.5 零拷贝、100% 内存 RMTFS/TFTP（**零 UFS NV 写入**）、**原生短信（MBIM SMS / QMI WMS；卡1 在 4G 下已实机验证收发与真实 MSISDN 读取，5G NR 短信传输待解决）**、支持注册表 `FallbackMsisdn1/2` 手动 MSISDN 回退、`SmsForceLte` 可逆 LTE 测试开关与发送时实时 RAT 诊断（默认关闭）；独立仓库：[SM8550-WoA-Modem](https://github.com/Huajidows/SM8550-WoA-Modem) |
 | **四摄原生相机** | `K60CamHal.sys` + `K60CamSource.dll` (Win11 Virtual Camera) | ✅ 可用 | 主摄 IMX800 / 前置 OV16A1Q / 超广角 OV08D10 / 微距 OV02B10 **全满帧 30 FPS（含 1080p）**、12.6MP/8MP/4MP/2MP 4 帧 ZSL 独立拍照（~0.30s 快门）、4 线程 Soft-ISP v2 + Auto-HDR LTM + CDAF、10/10 专业模式与 **PM8550 闪光/补光灯**、冷重启 `_PLD` 持久化；独立仓库：[SM8550-WoA-Camera](https://github.com/Huajidows/SM8550-WoA-Camera) |
 | **触摸屏** | `GoodixBerlinTouch.sys v1.1.0.3` | ✅ 可用 | SPI Goodix Berlin GT9916 多点触控；新增息屏低功耗 `0xA6` 手势模式，原生支持**双击亮屏（`0xCC`）与指纹区按压唤醒（`0x46`，按真机 GT9916R 标定 `area>=4`、指纹区框与 60ms 连续帧防毛刺确认 + 800ms 息屏稳定期）**，经 `HID\GDIX9916&Col02` Modern Standby 唤醒并暴露 `\\.\GoodixTouch` 控制接口与注册表持久化 |
 | **指纹 / Windows Hello** | `GoodixFod.sys v0.4.2.3` + `GoodixFodEngine.dll` + `GoodixFodOverlay.exe` | ✅ 可用 | Goodix 屏下光学（OFILM 模组，`gfsocrates` TA，由 `@WWK-QwQ` 贡献并联合优化）；联动 `Adreno740 v2.19.26.8` **原厂 1000-nit 硬件 LHBM 光斑**（按下 70ms 稳定后触发，自动适配全亮度区间与横竖屏）；具备 **Modern Standby (S0ix) 唤醒 `ldob9` 供电保活、两级传感器自恢复与锁屏无人静置零误报保护**、13 秒极速满录、一触秒解（媲美原生安卓）、删除后 TA 孤儿模板自动清理（单组上限 5 枚）；`Extract-SocratesFirmware.py` 已支持一键从本机无损提取 `gfsocrates.elf` 与 `goodix_persist/`；详见 [`drivers/GoodixFod/README.md`](drivers/GoodixFod/README.md) |
@@ -56,7 +56,7 @@ WoA-socrates/
 │   ├── SM8550Perf/         # SM8550 频率/温控调度驱动源码 (v2.3.5.0)
 │   ├── QcomPower/          # 电源电池驱动 (v2.1.10.0) 与实体键 ShengKeys 驱动源码 (v2.4.2.0)
 │   ├── K60Camera/          # 原生四摄驱动 (K60CamHal.sys + K60CamSource.dll + Soft-ISP v2 + PM8550 闪光灯)
-│   ├── SocratesModem/      # 5G 基带常驻驱动 (SocratesModem.sys) + MBBCx 网卡 (SocratesNet.sys v3.2.0.0，含原生 SMS)
+│   ├── SocratesModem/      # 5G 基带常驻驱动 (SocratesModem.sys) + MBBCx 网卡 (SocratesNet.sys v3.2.1.0，含原生 SMS)
 │   ├── GoodixBerlinTouch/  # Goodix Berlin SPI 触控与双击/指纹区低功耗唤醒驱动源码 (v1.1.0.3)
 │   ├── GoodixFod/          # Goodix 屏下光学 Windows Hello 指纹栈源码 (v0.4.2.3: WBDI + WBF 引擎 + LHBM FOD 覆盖层)
 │   ├── QcomUsb/            # USB 驱动源码
@@ -128,7 +128,7 @@ fastboot boot uefi/UEFI-socrates-v0.7-12g-experimental-windows.img
 
 以下功能与边界场景仍在持续完善中，使用前请知悉：
 
-1. **蜂窝通信范围**：5G/4G 双卡移动数据上网与原生短信已可用（SMS：卡1 在 4G 下已实机验证收发短信和真实 SIM MSISDN 读取，卡2 接收已通）。测试的 SIM2 中 `EF_MSISDN` 为空，可通过服务 Parameters 下的 `FallbackMsisdn2`（REG_SZ，默认关闭）手动填入真实号码（或经明确同意的占位号）使 Chat 不再只读。**短信发送在 4G（LTE）下正常**；5G NR 下 WMS 主客户端/订阅绑定/服务就绪均正常（`pcli=1 wbind=0 sready=1`），但 WMS 传输注册 `treg=0`，RAW_SEND 返回 `qe=53`。a12 增加可逆 `SmsForceLte` 测试开关（NAS Mode Preference 临时限定 GSM/UMTS/LTE，掉电恢复）及 NAS SMS 域诊断；5G NR 的短信传输仍未解决（可能需 IMS 或修改 Modem 短信域偏好）。语音通话（IMS/VoLTE）尚待开发。
+1. **蜂窝通信范围**：5G/4G 双卡移动数据上网与原生短信已可用（SMS：卡1 在 4G 下已实机验证收发短信和真实 SIM MSISDN 读取，卡2 接收已通）。测试的 SIM2 中 `EF_MSISDN` 为空，可通过服务 Parameters 下的 `FallbackMsisdn2`（REG_SZ，默认关闭）手动填入真实号码（或经明确同意的占位号）使 Chat 不再只读。**短信发送在 4G（LTE）下正常**；5G NR 下 WMS 主客户端/订阅绑定/服务就绪均正常（`pcli=1 wbind=0 sready=1`），但 WMS 传输注册 `treg=0`，RAW_SEND 返回 `qe=53`。a12 增加可逆 `SmsForceLte` 测试开关（NAS Mode Preference 临时限定 GSM/UMTS/LTE，掉电恢复）及 NAS SMS 域诊断；但最新日志仍为 a11，a12 尚未真机验证，且卡2 切槽后发送出现 `qr=65535 qe=65535`（QMI 超时）——a13 因此增加发送时同步查询 NAS RAT（日志 `nrat`/`ratifs` 区分 5G SA 与 LTE/EN-DC）及 QMI 超时一次重试。5G NR 的短信传输仍未解决（可能需 IMS 或修改 Modem 短信域偏好）。语音通话（IMS/VoLTE）尚待开发。
 2. **高分辨率无线串流**：硬件编码串流在 `1080p @ 120/144fps` 下运行流畅稳定；切换至 `2K` 及更高分辨率时可能出现画面闪烁或掉帧现象，正在排查定位中。
 3. **Windows 夜间模式掉帧**：开启系统内置“夜间模式”后会出现明显帧率骤降，该问题源于上游 GPU 显示管线驱动，需等待上游与后续版本协同修复。
 4. **专属控制面板**：Redmi K60 Pro 专属设备控制面板仍在开发与真机联调阶段，暂未随本版驱动整合包捆绑提供。
