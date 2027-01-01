@@ -10,7 +10,9 @@
 #include <stdint.h>
 
 #define SOCRATES_NET_CALLBACK_NAME  L"\\Callback\\SocratesModemNet"
-#define SOCRATES_NET_BRIDGE_MAGIC   0x534E4559u /* 'SNEY' v5 with SMS bridge */
+#define SOCRATES_NET_BRIDGE_MAGIC   0x534E455Au /* 'SNEZ' v6 with SMS + real MSISDN bridge */
+
+#define SOCRATES_MSISDN_LEN         32u
 
 #define SOCRATES_NET_OP_ATTACH      1u /* SocratesNet -> SocratesModem: attach & query TX/CTRL fn */
 #define SOCRATES_NET_OP_DETACH      2u /* SocratesNet -> SocratesModem: detach RX fn */
@@ -49,6 +51,8 @@ typedef struct _SOCRATES_WWAN_STATE {
     uint32_t slot_present[2];/* 1 if SIM physically present in slot 0 / slot 1 */
     uint32_t slot_ready[2];  /* 1 if USIM present & app detected/ready in slot 0 / slot 1 */
     char     slot_carrier[2][16]; /* Zero-PII ASCII: "CMCC"/"CUCC"/"CTCC"/"CBN"/"ABSENT"/"UNKNOWN" */
+    char     msisdn[SOCRATES_MSISDN_LEN]; /* Real SIM MSISDN (ASCII, optional leading '+'); empty if unavailable.
+                                           * Reported to Windows via MBIM SubscriberReadyStatus; never logged. */
 } SOCRATES_WWAN_STATE;
 
 /* ============================================================================

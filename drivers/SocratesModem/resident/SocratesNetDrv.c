@@ -111,6 +111,7 @@ typedef struct _SNET_DEVICE_CTX {
     uint32_t                LastActiveSlot;
     uint32_t                LastMcc;
     uint32_t                LastMnc;
+    char                    LastMsisdn[SOCRATES_MSISDN_LEN];
     uint32_t                LastSlotState[2];
 
     /* Stats */
@@ -606,33 +607,42 @@ static uint32_t SnetBuildDeviceCapsExact(const SOCRATES_WWAN_STATE *st, uint8_t 
 
 static uint32_t SnetBuildReadyStatus(const SOCRATES_WWAN_STATE *st, uint8_t *buf, uint32_t cap)
 {
-    /* MBIM_SUBSCRIBER_READY_INFO (28B fixed + strings) */
-    memset(buf, 0, 28u);
-    uint32_t cur = 28u, off = 0, len = 0;
+    /* MBIM_SUBSCRIBER_READY_INFO: 28B fixed header; each telephone number adds
+     * an 8B OL pair (we report at most one, the real SIM MSISDN). */
     uint32_t slot = (st->active_slot_idx < 2u) ? st->active_slot_idx : 0u;
     uint32_t mcc = 0u, mnc = 0u;
     int has_plmn = SnetEffectivePlmn(st, &mcc, &mnc);
     int carrier_known = has_plmn || (st->slot_carrier[slot][0] == 'U');
     uint32_t ready_state = !st->slot_present[slot] ? 2u /* SimNotInserted */
                          : ((st->sim_ready && carrier_known) ? 1u /* Initialized */ : 0u /* NotInitialized */);
-    mbim_wr32(buf + 0, ready_state);
+    const char *msisdn = st->msisdn;
+    int has_msisdn = (ready_state == 1u && msisdn[0] != '\0');
+    uint32_t hdr = has_msisdn ? 36u : 28u;
+    if (cap < hdr) return 0u;
+    memset(buf, 0, hdr);
+    uint32_t cur = hdr, off = 0u, len = 0u;
+    mbim_wr32(buf + 0u, ready_state);
     if (ready_state == 1u) {
         char plmn[8], sub[20], iccid[24];
         if (!has_plmn) { mcc = 460u; mnc = 0u; }
         SnetFormatPlmnAscii(plmn, mcc, mnc);
-        uint32_t p = 0;
+        uint32_t p = 0u;
         while (plmn[p] && p < 6u) { sub[p] = plmn[p]; p++; }
         while (p < 14u) sub[p++] = '0';
         sub[14] = (slot == 1u) ? '2' : '1';
         sub[15] = '\0';
         len = mbim_append_ascii_as_utf16(buf, &cur, sub, cap, &off);
-        mbim_wr32(buf + 4, off); mbim_wr32(buf + 8, len);
+        mbim_wr32(buf + 4u, off); mbim_wr32(buf + 8u, len);
         SnetBuildSynthIccid(st, slot, iccid);
         len = mbim_append_ascii_as_utf16(buf, &cur, iccid, cap, &off);
-        mbim_wr32(buf + 12, off); mbim_wr32(buf + 16, len);
+        mbim_wr32(buf + 12u, off); mbim_wr32(buf + 16u, len);
+        if (has_msisdn) {
+            len = mbim_append_ascii_as_utf16(buf, &cur, msisdn, cap, &off);
+            mbim_wr32(buf + 28u, off); mbim_wr32(buf + 32u, len);
+        }
     }
-    mbim_wr32(buf + 20, 0u); /* ReadyInfo */
-    mbim_wr32(buf + 24, 0u); /* ElementCount (TNs) */
+    mbim_wr32(buf + 20u, 0u); /* ReadyInfo */
+    mbim_wr32(buf + 24u, has_msisdn ? 1u : 0u); /* TelephoneNumbersCount */
     return cur;
 }
 
@@ -1489,13 +1499,25 @@ static VOID SnetWorkerRoutine(PVOID ctx)
                 int carrier_known = has_plmn || (st.slot_carrier[slot][0] == 'U');
                 uint32_t eff_sim_ready = (st.sim_ready && carrier_known) ? 1u : 0u;
                 int plmn_changed = (cur_mcc != d->LastMcc || cur_mnc != d->LastMnc);
-                if (eff_sim_ready != d->LastSimReady || st.active_slot_idx != d->LastActiveSlot || (eff_sim_ready && plmn_changed)) {
+                int sim_ready_changed = (eff_sim_ready != d->LastSimReady);
+                char cur_msisdn[SOCRATES_MSISDN_LEN];
+                memcpy(cur_msisdn, st.msisdn, sizeof(cur_msisdn));
+                cur_msisdn[sizeof(cur_msisdn) - 1u] = '\0';
+                int msisdn_changed = (memcmp(cur_msisdn, d->LastMsisdn, sizeof(cur_msisdn)) != 0);
+                if (sim_ready_changed || st.active_slot_idx != d->LastActiveSlot ||
+                    (eff_sim_ready && (plmn_changed || msisdn_changed))) {
                     d->LastSimReady = eff_sim_ready;
                     d->LastActiveSlot = st.active_slot_idx;
                     d->LastMcc = cur_mcc;
                     d->LastMnc = cur_mnc;
+                    memcpy(d->LastMsisdn, cur_msisdn, sizeof(cur_msisdn));
                     uint32_t l = SnetBuildReadyStatus(&st, info, sizeof(info));
                     SnetSendUnsolicited(d, kUuidBasicConnect, MBIM_CID_SUBSCRIBER_READY_STATUS, info, l);
+                    if (msisdn_changed || sim_ready_changed) {
+                        SnetLogStr(d, "[MBIM] MSISDN ");
+                        SnetLogStr(d, cur_msisdn[0] ? "present" : "empty");
+                        SnetLogStr(d, "\r\n");
+                    }
                 }
                 if (st.registered != d->LastRegistered || st.radio_sw_on != d->LastRadioOn || (st.registered && plmn_changed)) {
                     d->LastRegistered = st.registered;
@@ -2036,7 +2058,7 @@ static NTSTATUS SnetDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&d->WorkerThread, NULL);
     ZwClose(th);
 
-    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.1.0.0 SMS START ===\r\n");
+    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.1.1.0 SMS+MSISDN START ===\r\n");
     SnetLogFlush(d);
     return STATUS_SUCCESS;
 }

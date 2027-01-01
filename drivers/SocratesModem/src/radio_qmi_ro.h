@@ -25,6 +25,7 @@
 #define RADIO_DMS_GET_MFR               0x0021u
 #define RADIO_DMS_GET_MODEL             0x0022u
 #define RADIO_DMS_GET_REV_ID            0x0023u
+#define RADIO_DMS_GET_MSISDN            0x0024u
 #define RADIO_DMS_GET_OP_MODE           0x002Du
 
 /* UIM read-only GET message IDs */

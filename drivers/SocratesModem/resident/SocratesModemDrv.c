@@ -346,6 +346,7 @@ typedef struct _SOCRATES_MODEM_CTX {
     int      sms_inited;
     int      sms_init_fail_logged;
     LARGE_INTEGER sms_init_retry;
+    char     msisdn[SOCRATES_MSISDN_LEN]; /* Real SIM MSISDN; passed to Windows MBIM ready info, never logged */
     uint32_t wms_ind_head;
     uint32_t wms_ind_tail;
     uint32_t wms_ind_count;
@@ -1945,6 +1946,9 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
     if (src_port == c->dms_port && c->dms_port != 0u) {
         if (hdr.msg_id == RADIO_DMS_GET_REV_ID && qok) {
             (void)radio_qmi_parse_ascii_tlv(data, len, 0x01u, c->status.dms_rev, sizeof(c->status.dms_rev));
+        } else if (hdr.msg_id == RADIO_DMS_GET_MSISDN && qok) {
+            memset(c->msisdn, 0, sizeof(c->msisdn));
+            (void)radio_qmi_parse_ascii_tlv(data, len, 0x01u, c->msisdn, sizeof(c->msisdn));
         } else if (hdr.msg_id == RADIO_DMS_GET_OP_MODE && qok) {
             uint8_t mode = 0xffu;
             if (radio_qmi_parse_op_mode(data, len, &mode)) {
@@ -1981,6 +1985,7 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
         }
         radio_uim_card_status st;
         if (radio_qmi_parse_uim_card_status(data, len, &st)) {
+            uint32_t prev_sel = c->selected_slot_idx;
             c->status.uim_num_slots = (st.num_slots >= 2u) ? st.num_slots : 2u;
             if (c->selected_slot_idx >= 2u) {
                 if (c->slot_present[0]) c->selected_slot_idx = 0u;
@@ -1991,6 +1996,9 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                 if (c->slot_present[other]) c->selected_slot_idx = other;
             }
             uint32_t sel = c->selected_slot_idx;
+            if (sel != prev_sel) {
+                memset(c->msisdn, 0, sizeof(c->msisdn));
+            }
             c->status.uim_active_slot = sel + 1u;
             if (sel < st.num_slots && st.slots[sel].card_state == 1u) {
                 c->status.uim_card_state = st.slots[sel].card_state;
@@ -2005,6 +2013,9 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                     c->provisioned_slot_1b = 0u;
                     c->usim_prov_sent = 0;
                 }
+            }
+            if (c->status.uim_app_state != 7u) {
+                memset(c->msisdn, 0, sizeof(c->msisdn));
             }
         }
     } else if (src_port == c->uim_port && c->uim_port != 0u && hdr.msg_id == RADIO_UIM_GET_SLOTS_STATUS && qok) {
@@ -2901,6 +2912,7 @@ restart_mpss:;
                     initial_queried = 1;
                     (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_REV_ID);
                     (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_OP_MODE);
+                    (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_MSISDN);
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_CARD_STATUS);
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_SLOTS_STATUS);
                     last_poll = now;
@@ -2918,10 +2930,12 @@ restart_mpss:;
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_SLOTS_STATUS);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, RADIO_NAS_GET_SERVING_SYSTEM);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, 0x0025u);
+                    (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_MSISDN);
                     last_poll = now;
                 } else if (initial_queried && ((now.QuadPart - last_poll.QuadPart) / 10000LL) >= 3000) {
                     last_poll = now;
                     (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_OP_MODE);
+                    (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_MSISDN);
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_CARD_STATUS);
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_SLOTS_STATUS);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, RADIO_NAS_GET_SERVING_SYSTEM);
@@ -2994,6 +3008,7 @@ restart_mpss:;
         c->status.version = SOCRATES_MODEM_STATUS_VERSION;
         c->status.dms_op_mode = 0xffu;
         c->status.uim_gw_pri = 0xffffu;
+        memset(c->msisdn, 0, sizeof(c->msisdn));
         KeReleaseSpinLock(&c->status_lock, irql);
         sleep_ms(2000u);
         if (InterlockedCompareExchange(&c->stop_flag, 0, 0) == 0) goto restart_mpss;
@@ -3660,6 +3675,8 @@ static void modem_wwan_fill_state(SOCRATES_MODEM_CTX *c, SOCRATES_WWAN_STATE *st
     st->home_name[sizeof(st->home_name) - 1u] = '\0';
     memcpy(st->fw_rev, c->status.dms_rev, sizeof(st->fw_rev) - 1u);
     st->fw_rev[sizeof(st->fw_rev) - 1u] = '\0';
+    memcpy(st->msisdn, c->msisdn, sizeof(st->msisdn) - 1u);
+    st->msisdn[sizeof(st->msisdn) - 1u] = '\0';
     st->num_slots = 2u;
     st->active_slot_idx = (c->selected_slot_idx < 2u) ? c->selected_slot_idx : 0u;
     st->slot_present[0] = c->slot_present[0];
@@ -4592,6 +4609,7 @@ static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STA
         c->status.nas_mnc = 0u;
         c->status.nas_rsrp_dbm = 0;
         c->status.home_net_name[0] = '\0';
+        memset(c->msisdn, 0, sizeof(c->msisdn));
         KeReleaseSpinLock(&c->status_lock, irql);
         c->sms_inited = 0;
         c->sms_init_fail_logged = 0;
@@ -4892,7 +4910,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v1.1 SMS START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v1.2 SMS+MSISDN START ===\r\n");
     mlog_flush(c);
 
     HANDLE th = NULL;
