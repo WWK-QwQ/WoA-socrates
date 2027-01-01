@@ -27,6 +27,7 @@
 #define RADIO_DMS_GET_REV_ID            0x0023u
 #define RADIO_DMS_GET_MSISDN            0x0024u
 #define RADIO_DMS_GET_OP_MODE           0x002Du
+#define RADIO_DMS_BIND_SUBSCRIPTION     0x0054u
 
 /* UIM read-only GET message IDs */
 #define RADIO_UIM_GET_CARD_STATUS       0x002Fu

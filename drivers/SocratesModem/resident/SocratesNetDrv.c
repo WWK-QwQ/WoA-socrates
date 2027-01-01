@@ -646,6 +646,36 @@ static uint32_t SnetBuildReadyStatus(const SOCRATES_WWAN_STATE *st, uint8_t *buf
     return cur;
 }
 
+static VOID SnetLogReadyInfo(SNET_DEVICE_CTX *d, const char *kind,
+                             const SOCRATES_WWAN_STATE *st,
+                             const uint8_t *info, uint32_t info_len)
+{
+    uint32_t state = (info_len >= 4u) ? mbim_rd32(info) : 0xFFFFFFFFu;
+    uint32_t tn = (info_len >= 28u) ? mbim_rd32(info + 24u) : 0xFFFFFFFFu;
+    uint32_t slot = (st && st->active_slot_idx < 2u) ? st->active_slot_idx : 0u;
+    char carrier[17];
+    uint32_t n = 0u;
+    if (st) {
+        while (n < 16u && st->slot_carrier[slot][n] != '\0') {
+            char ch = st->slot_carrier[slot][n];
+            carrier[n++] = (ch >= 32 && ch < 127) ? ch : '?';
+        }
+    }
+    carrier[n] = '\0';
+    SnetLogStr(d, "[MBIM] READY "); SnetLogStr(d, kind);
+    SnetLogStr(d, " state="); SnetLogU32(d, state);
+    SnetLogStr(d, " tn="); SnetLogU32(d, tn);
+    SnetLogStr(d, " slot="); SnetLogU32(d, slot);
+    if (st) {
+        SnetLogStr(d, " sim="); SnetLogU32(d, st->sim_ready);
+        SnetLogStr(d, " reg="); SnetLogU32(d, st->registered);
+        SnetLogStr(d, " mcc="); SnetLogU32(d, st->mcc);
+        SnetLogStr(d, " mnc="); SnetLogU32(d, st->mnc);
+        SnetLogStr(d, " carrier="); SnetLogStr(d, carrier);
+    }
+    SnetLogStr(d, "\r\n");
+}
+
 static uint32_t SnetComputeSlotState(const SOCRATES_WWAN_STATE *st, uint32_t slot_id)
 {
     if (slot_id >= 2u) return 0u; /* Unknown */
@@ -1304,6 +1334,7 @@ static VOID SnetHandleMbimMessage(SNET_DEVICE_CTX *d, const uint8_t *msg, uint32
             break;
         case MBIM_CID_SUBSCRIBER_READY_STATUS:
             out_len = SnetBuildReadyStatus(&st, info, sizeof(info));
+            SnetLogReadyInfo(d, "qry", &st, info, out_len);
             break;
         case MBIM_CID_RADIO_STATE:
             if (cmd_type == MBIM_CMD_SET && in_buf && in_len >= 4u) {
@@ -1449,6 +1480,12 @@ static VOID SnetHandleMbimMessage(SNET_DEVICE_CTX *d, const uint8_t *msg, uint32
         status = MBIM_STATUS_NO_DEVICE_SUPPORT;
     }
 
+    if (status != MBIM_STATUS_SUCCESS && memcmp(uuid, kUuidSms, 16u) != 0) {
+        SnetLogStr(d, "[MBIM] FAIL cid="); SnetLogU32(d, cid);
+        SnetLogStr(d, " type="); SnetLogU32(d, cmd_type);
+        SnetLogStr(d, " status="); SnetLogU32(d, status); SnetLogStr(d, "\r\n");
+    }
+
     uint32_t rlen = mbim_wrap_cmd_done(rsp, sizeof(rsp), txn, uuid, cid, status, info, out_len);
     SnetPushMbimMsg(d, rsp, rlen);
     SnetLogFlush(d);
@@ -1513,6 +1550,7 @@ static VOID SnetWorkerRoutine(PVOID ctx)
                     memcpy(d->LastMsisdn, cur_msisdn, sizeof(cur_msisdn));
                     uint32_t l = SnetBuildReadyStatus(&st, info, sizeof(info));
                     SnetSendUnsolicited(d, kUuidBasicConnect, MBIM_CID_SUBSCRIBER_READY_STATUS, info, l);
+                    SnetLogReadyInfo(d, "ntf", &st, info, l);
                     if (msisdn_changed || sim_ready_changed) {
                         SnetLogStr(d, "[MBIM] MSISDN ");
                         SnetLogStr(d, cur_msisdn[0] ? "present" : "empty");
@@ -2058,7 +2096,7 @@ static NTSTATUS SnetDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&d->WorkerThread, NULL);
     ZwClose(th);
 
-    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.1.1.0 SMS+MSISDN START ===\r\n");
+    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.1.2.0 SMS+MSISDN START ===\r\n");
     SnetLogFlush(d);
     return STATUS_SUCCESS;
 }
