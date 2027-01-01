@@ -148,6 +148,7 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
 #define WMS_MSG_SET_PRIMARY      0x0045u
 #define WMS_MSG_BIND_SUB         0x004Cu
 #define WMS_STORAGE_UIM          0u
+
 #define WMS_STORAGE_NV           1u
 #define WMS_STORAGE_NONE         0xFFu
 #define WMS_MODE_GW              1u
@@ -158,6 +159,26 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
 #define WMS_TAG_MO_NOT_SENT      3u
 #define MODEM_WMS_IND_MAX        8u
 #define MODEM_WMS_IND_BYTES      512u
+
+/* QMI UIM (service 0x0B) own-number fallback.  When DMS Get MSISDN has no
+ * value for the active SIM (e.g. secondary-slot NotProvisioned), read the
+ * subscriber's own number from EF_MSISDN (6F40, linear fixed) directly.
+ * The file can live under ADF_USIM, DF_TELECOM or (legacy) DF_GSM. */
+#define UIM_MSG_READ_RECORD      0x0021u
+#define UIM_MSG_GET_FILE_ATTRIBUTES 0x0024u
+#define UIM_EF_MSISDN            0x6F40u
+#define MODEM_UIM_MSISDN_VARIANTS 6u
+#define MODEM_UIM_TIMEOUT_100NS  30000000LL  /* 3 s */
+#define MODEM_UIM_GAP_100NS      15000000LL  /* 1.5 s between variants */
+#define MODEM_UIM_CYCLE_GAP_100NS 300000000LL /* 30 s after a failed cycle */
+#define MODEM_UIM_EMPTY_GAP_100NS 600000000LL /* 60 s after an empty cycle */
+
+/* DMS subscription 1 = primary UIM GW session, 2 = secondary GW session.
+ * This driver keeps a single primary-gw-provisioning session and moves it to
+ * the active slot, so DMS must stay on the primary subscription.  Binding to
+ * the secondary subscription on SIM2 returns UimUninitialized because no
+ * secondary UIM session exists. */
+#define MODEM_DMS_SUB_PRIMARY    1u
 
 /* ============================================================================
  * Minimal ring log -> C:\Users\Public\socrates_modem_drv.log
@@ -349,10 +370,10 @@ typedef struct _SOCRATES_MODEM_CTX {
     char     msisdn[SOCRATES_MSISDN_LEN]; /* Real SIM MSISDN; passed to Windows MBIM ready info, never logged */
 
     /* QMI DMS per-subscription binding for dual-SIM MSISDN (dual standby) */
-    uint32_t dms_sub_target;       /* 1-based subscription of the active SIM slot */
-    uint32_t dms_sub_bound;        /* last successfully bound DMS subscription (0 = none) */
+    uint32_t dms_sub_target;       /* 1-based physical slot tracked by the DMS state machine */
+    uint32_t dms_sub_bound;        /* bound DMS subscription (0 = none, else primary) */
     uint16_t dms_bind_txn;         /* txn of outstanding Bind Subscription request */
-    uint16_t dms_bind_txn_sub;     /* target subscription of outstanding bind */
+    uint16_t dms_bind_txn_sub;     /* physical slot target of outstanding bind (stale check) */
     uint16_t dms_msisdn_txn;       /* txn of outstanding Get MSISDN request */
     uint8_t  dms_bind_mode;        /* 0 = 4-byte TLV (1-based), 1 = 1-byte TLV (0-based) */
     uint8_t  dms_bind_fail_mask;   /* bit per bind encoding that failed for current target */
@@ -366,6 +387,21 @@ typedef struct _SOCRATES_MODEM_CTX {
     LARGE_INTEGER dms_bind_sent_at;
     LARGE_INTEGER dms_bind_next_try;
     LARGE_INTEGER dms_msisdn_next_query;
+
+    /* UIM EF_MSISDN own-number fallback (async GET_FILE_ATTRIBUTES + READ_RECORD) */
+    char     uim_msisdn[SOCRATES_MSISDN_LEN];
+    uint16_t uim_msisdn_txn;        /* txn of outstanding UIM request */
+    uint8_t  uim_msisdn_valid;      /* uim_msisdn[] holds a decoded number */
+    uint8_t  uim_msisdn_variant;    /* next/current path+session variant */
+    uint8_t  uim_msisdn_phase;      /* 0 = GET_FILE_ATTRIBUTES, 1 = READ_RECORD */
+    uint8_t  uim_msisdn_record;     /* next 1-based record to read */
+    uint16_t uim_msisdn_record_size;
+    uint16_t uim_msisdn_record_count;
+    uint32_t uim_msisdn_attempt_count;
+    uint32_t uim_msisdn_log_mask;   /* bit per variant already logged */
+    uint32_t uim_msisdn_attr_log_mask;
+    LARGE_INTEGER uim_msisdn_sent_at;
+    LARGE_INTEGER uim_msisdn_next_try;
     uint32_t wms_ind_head;
     uint32_t wms_ind_tail;
     uint32_t wms_ind_count;
@@ -1998,6 +2034,134 @@ static int send_qmi_uim_provision_gw(SOCRATES_MODEM_CTX *c, uint8_t slot_1b,
     return qrtr_emit(c, QRTR_TYPE_DATA, PORT_QMI_CLI, c->uim_node, c->uim_port, req, 7u + tlv_tot);
 }
 
+/* Decode one EF_MSISDN record (TS 31.102 4.2.26): optional alpha identifier
+ * (X bytes), BCD length, TON/NPI, 10 BCD bytes, capability/extension bytes.
+ * Returns 1 and fills out[] with the dialling number (optional leading '+')
+ * when a usable number is present.  The number itself is never logged. */
+static int modem_decode_ef_msisdn(const uint8_t *rec, uint32_t len, char *out, uint32_t out_cap)
+{
+    if (!rec || !out || out_cap < 5u || len < 14u) return 0;
+    out[0] = '\0';
+    uint32_t x = len - 14u;
+    uint8_t bcd_len = rec[x];
+    uint8_t ton_npi = rec[x + 1u];
+    if (bcd_len == 0u || bcd_len > 11u || ton_npi == 0xffu) return 0;
+    uint32_t nbytes = (uint32_t)bcd_len - 1u;
+    if (nbytes == 0u) return 0;
+
+    uint32_t w = 0u;
+    if (((ton_npi >> 4) & 0x07u) == 1u) out[w++] = '+';
+    const uint8_t *digits = rec + x + 2u;
+    int done = 0;
+    for (uint32_t i = 0u; i < nbytes && !done; ++i) {
+        uint8_t nib[2];
+        nib[0] = (uint8_t)(digits[i] & 0x0fu);
+        nib[1] = (uint8_t)((digits[i] >> 4) & 0x0fu);
+        for (uint32_t k = 0u; k < 2u; ++k) {
+            if (nib[k] == 0x0fu) { done = 1; break; }
+            if (nib[k] > 9u) { out[0] = '\0'; return 0; }
+            if (w + 1u >= out_cap) { out[0] = '\0'; return 0; }
+            out[w++] = (char)('0' + nib[k]);
+        }
+    }
+    if (w == 0u) return 0;
+    out[w] = '\0';
+    uint32_t digits_only = w - (out[0] == '+' ? 1u : 0u);
+    if (digits_only < 3u) { out[0] = '\0'; return 0; }
+    return 1;
+}
+
+/* Parse the first fields of QMI UIM Get File Attributes "File Attributes"
+ * (TLV 0x11): file_size, file_id, file_type, record_size, record_count. */
+static int modem_parse_uim_file_attrs(const uint8_t *p, uint32_t len,
+                                      uint16_t *record_size, uint16_t *record_count,
+                                      uint8_t *file_type)
+{
+    if (!p || !record_size || !record_count || !file_type || len < 9u) return 0;
+    *file_type = p[4];
+    *record_size = le16(p + 5u);
+    *record_count = le16(p + 7u);
+    return 1;
+}
+
+/* Advance to the next session/path variant and schedule the next try.
+ * Called from response processing and the DMS tick, both with status_lock. */
+static void modem_uim_msisdn_next_variant_locked(SOCRATES_MODEM_CTX *c,
+                                                 const LARGE_INTEGER *now, int empty)
+{
+    uint32_t nv = ((uint32_t)c->uim_msisdn_variant + 1u) % MODEM_UIM_MSISDN_VARIANTS;
+    c->uim_msisdn_variant = (uint8_t)nv;
+    c->uim_msisdn_phase = 0u;
+    c->uim_msisdn_record = 0u;
+    c->uim_msisdn_record_size = 0u;
+    c->uim_msisdn_record_count = 0u;
+    c->uim_msisdn_next_try.QuadPart = now->QuadPart +
+        (nv == 0u ? (empty ? MODEM_UIM_EMPTY_GAP_100NS : MODEM_UIM_CYCLE_GAP_100NS)
+                  : MODEM_UIM_GAP_100NS);
+}
+
+/* Build and send QMI UIM GET_FILE_ATTRIBUTES (0x0024) for EF_MSISDN.  Only
+ * queues the request; the response is handled in handle_qmi_cli_rx() on the
+ * same worker thread. */
+static int send_qmi_uim_get_file_attributes(SOCRATES_MODEM_CTX *c, uint8_t session_type,
+                                            const uint8_t *path, uint32_t path_len,
+                                            uint16_t file_id, uint16_t *txn_out)
+{
+    if (!c || !c->uim_port || !path || path_len > 8u || !txn_out) return 0;
+    uint8_t req[48];
+    uint32_t pos = 7u;
+    uint16_t txn = ++c->cli_txn;
+    if (txn == 0u) txn = ++c->cli_txn;
+    req[0] = RADIO_QMI_CTL_REQ;
+    radio_qmi_put16(req + 1u, txn);
+    radio_qmi_put16(req + 3u, UIM_MSG_GET_FILE_ATTRIBUTES);
+    req[pos++] = 0x01u; radio_qmi_put16(req + pos, 2u); pos += 2u;  /* Session TLV */
+    req[pos++] = session_type;
+    req[pos++] = 0x00u;
+    req[pos++] = 0x02u; radio_qmi_put16(req + pos, (uint16_t)(3u + path_len)); pos += 2u;
+    radio_qmi_put16(req + pos, file_id); pos += 2u;
+    req[pos++] = (uint8_t)path_len;
+    memcpy(req + pos, path, path_len); pos += path_len;
+    radio_qmi_put16(req + 5u, (uint16_t)(pos - 7u));
+    if (!qrtr_emit(c, QRTR_TYPE_DATA, PORT_QMI_CLI, c->uim_node, c->uim_port, req, pos)) return 0;
+    *txn_out = txn;
+    return 1;
+}
+
+/* Build and send QMI UIM READ_RECORD (0x0021) for EF_MSISDN.  The active
+ * gateway session is used for variants 0..2, the per-slot card session for
+ * variants 3..5.  The record length comes from GET_FILE_ATTRIBUTES because
+ * QMI expects the actual record size.  This only queues the request; the
+ * response is handled in handle_qmi_cli_rx() on the same worker thread. */
+static int send_qmi_uim_read_record(SOCRATES_MODEM_CTX *c, uint8_t session_type,
+                                    const uint8_t *path, uint32_t path_len,
+                                    uint16_t file_id, uint16_t record_number,
+                                    uint16_t record_length, uint16_t *txn_out)
+{
+    if (!c || !c->uim_port || !path || path_len > 8u || !txn_out) return 0;
+    uint8_t req[48];
+    uint32_t pos = 7u;
+    uint16_t txn = ++c->cli_txn;
+    if (txn == 0u) txn = ++c->cli_txn;
+    req[0] = RADIO_QMI_CTL_REQ;
+    radio_qmi_put16(req + 1u, txn);
+    radio_qmi_put16(req + 3u, UIM_MSG_READ_RECORD);
+    req[pos++] = 0x01u; radio_qmi_put16(req + pos, 2u); pos += 2u;  /* Session TLV */
+    req[pos++] = session_type;
+    req[pos++] = 0x00u;
+    req[pos++] = 0x02u; radio_qmi_put16(req + pos, (uint16_t)(3u + path_len)); pos += 2u;
+    radio_qmi_put16(req + pos, file_id); pos += 2u;
+    req[pos++] = (uint8_t)path_len;
+    memcpy(req + pos, path, path_len); pos += path_len;
+    req[pos++] = 0x03u; radio_qmi_put16(req + pos, 4u); pos += 2u;  /* Record TLV */
+    radio_qmi_put16(req + pos, record_number); pos += 2u;
+    radio_qmi_put16(req + pos, record_length); pos += 2u;
+    radio_qmi_put16(req + 5u, (uint16_t)(pos - 7u));
+    if (!qrtr_emit(c, QRTR_TYPE_DATA, PORT_QMI_CLI, c->uim_node, c->uim_port, req, pos)) return 0;
+    *txn_out = txn;
+    return 1;
+}
+
 static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const uint8_t *data, uint32_t len)
 {
     radio_qmi_header hdr;
@@ -2021,7 +2185,7 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                 if (tgt != c->dms_sub_target) {
                     /* stale bind result after an active-slot change: ignore */
                 } else if (qok) {
-                    c->dms_sub_bound = tgt;
+                    c->dms_sub_bound = MODEM_DMS_SUB_PRIMARY;
                     c->dms_bind_unknown = 0u;
                     c->dms_bind_fail_mask = 0u;
                     c->dms_bind_next_try.QuadPart = 0;
@@ -2029,13 +2193,15 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                     c->dms_msisdn_fail_count = 0u;
                     c->dms_msisdn_last_qr = 0u;
                     c->dms_msisdn_last_qe = 0u;
-                    mlog_str(c, "[DMS] bind ok sub="); mlog_u32(c, tgt);
+                    mlog_str(c, "[DMS] bind ok sub="); mlog_u32(c, MODEM_DMS_SUB_PRIMARY);
+                    mlog_str(c, " slot="); mlog_u32(c, tgt);
                     mlog_str(c, " mode="); mlog_str(c, mode ? "1B" : "4B");
                     mlog_str(c, "\r\n");
                 } else {
                     c->dms_bind_fail_mask |= (uint8_t)(1u << mode);
                     if ((old_mask & (1u << mode)) == 0u) {
-                        mlog_str(c, "[DMS] bind fail sub="); mlog_u32(c, tgt);
+                        mlog_str(c, "[DMS] bind fail sub="); mlog_u32(c, MODEM_DMS_SUB_PRIMARY);
+                        mlog_str(c, " slot="); mlog_u32(c, tgt);
                         mlog_str(c, " mode="); mlog_str(c, mode ? "1B" : "4B");
                         mlog_str(c, " qr="); mlog_u32(c, qr);
                         mlog_str(c, " qe="); mlog_u32(c, qe);
@@ -2050,9 +2216,19 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
             if (c->dms_msisdn_txn != 0u && hdr.txn_id == c->dms_msisdn_txn) {
                 c->dms_msisdn_txn = 0u;
                 if (qok && c->status.uim_app_state == 7u) {
-                    memset(c->msisdn, 0, sizeof(c->msisdn));
-                    (void)radio_qmi_parse_ascii_tlv(data, len, 0x01u, c->msisdn, sizeof(c->msisdn));
-                    uint8_t present = c->msisdn[0] ? 1u : 0u;
+                    char dms_num[SOCRATES_MSISDN_LEN];
+                    memset(dms_num, 0, sizeof(dms_num));
+                    (void)radio_qmi_parse_ascii_tlv(data, len, 0x01u, dms_num, sizeof(dms_num));
+                    uint8_t present = dms_num[0] ? 1u : 0u;
+                    if (present) {
+                        memcpy(c->msisdn, dms_num, sizeof(c->msisdn));
+                        c->msisdn[sizeof(c->msisdn) - 1u] = '\0';
+                    } else if (c->uim_msisdn_valid) {
+                        memcpy(c->msisdn, c->uim_msisdn, sizeof(c->msisdn));
+                        c->msisdn[sizeof(c->msisdn) - 1u] = '\0';
+                    } else {
+                        memset(c->msisdn, 0, sizeof(c->msisdn));
+                    }
                     c->dms_msisdn_fail_count = 0u;
                     c->dms_msisdn_last_qr = 0u;
                     c->dms_msisdn_last_qe = 0u;
@@ -2060,6 +2236,7 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                         mlog_str(c, "[DMS] msisdn ");
                         mlog_str(c, present ? "present" : "empty");
                         mlog_str(c, " sub="); mlog_u32(c, c->dms_sub_bound);
+                        mlog_str(c, " slot="); mlog_u32(c, c->dms_sub_target);
                         mlog_str(c, "\r\n");
                     }
                     c->dms_msisdn_have_result = 1u;
@@ -2076,6 +2253,7 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                         mlog_str(c, "[DMS] msisdn fail qr="); mlog_u32(c, hdr.qmi_result);
                         mlog_str(c, " qe="); mlog_u32(c, hdr.qmi_error);
                         mlog_str(c, " sub="); mlog_u32(c, c->dms_sub_bound);
+                        mlog_str(c, " slot="); mlog_u32(c, c->dms_sub_target);
                         mlog_str(c, " n="); mlog_u32(c, c->dms_msisdn_fail_count);
                         mlog_str(c, "\r\n");
                     }
@@ -2131,6 +2309,9 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
             if (sel != prev_sel) {
                 memset(c->msisdn, 0, sizeof(c->msisdn));
                 c->dms_sub_target = sel + 1u;
+                c->dms_sub_bound = 0u;
+                c->dms_bind_mode = 0u;
+                c->dms_bind_unknown = 0u;
                 c->dms_bind_txn = 0u;
                 c->dms_bind_txn_sub = 0u;
                 c->dms_msisdn_txn = 0u;
@@ -2142,6 +2323,19 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                 c->dms_msisdn_last_qe = 0u;
                 c->dms_wait_logged = 0u;
                 c->dms_msisdn_have_result = 0u;
+                c->uim_msisdn_txn = 0u;
+                c->uim_msisdn_valid = 0u;
+                c->uim_msisdn[0] = '\0';
+                c->uim_msisdn_variant = 0u;
+                c->uim_msisdn_phase = 0u;
+                c->uim_msisdn_record = 0u;
+                c->uim_msisdn_record_size = 0u;
+                c->uim_msisdn_record_count = 0u;
+                c->uim_msisdn_attempt_count = 0u;
+                c->uim_msisdn_log_mask = 0u;
+                c->uim_msisdn_attr_log_mask = 0u;
+                c->uim_msisdn_sent_at.QuadPart = 0;
+                c->uim_msisdn_next_try.QuadPart = 0;
             }
             c->status.uim_active_slot = sel + 1u;
             if (sel < st.num_slots && st.slots[sel].card_state == 1u) {
@@ -2162,7 +2356,159 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                 memset(c->msisdn, 0, sizeof(c->msisdn));
                 c->dms_msisdn_txn = 0u;
                 c->dms_msisdn_have_result = 0u;
+                c->uim_msisdn_txn = 0u;
+                c->uim_msisdn_valid = 0u;
+                c->uim_msisdn[0] = '\0';
+                c->uim_msisdn_variant = 0u;
+                c->uim_msisdn_phase = 0u;
+                c->uim_msisdn_record = 0u;
+                c->uim_msisdn_record_size = 0u;
+                c->uim_msisdn_record_count = 0u;
+                c->uim_msisdn_next_try.QuadPart = 0;
             }
+        }
+    } else if (src_port == c->uim_port && c->uim_port != 0u &&
+               hdr.msg_id == UIM_MSG_GET_FILE_ATTRIBUTES && c->uim_msisdn_txn != 0u &&
+               hdr.txn_id == c->uim_msisdn_txn) {
+        uint32_t v = (uint32_t)c->uim_msisdn_variant;
+        uint32_t attempts = ++c->uim_msisdn_attempt_count;
+        uint16_t qr = hdr.qmi_result, qe = hdr.qmi_error;
+        uint16_t sw1 = 0u, sw2 = 0u, sw_len = 0u, attr_len = 0u;
+        uint16_t rsz = 0u, rcnt = 0u;
+        uint8_t ftype = 0u;
+        int have_sw = 0, attrs_ok = 0, usable = 0, log_attr = 0;
+        c->uim_msisdn_txn = 0u;
+        if (qok) {
+            const uint8_t *sp = radio_qmi_find_tlv(data, len, 0x10u, &sw_len);
+            if (sp && sw_len >= 2u) {
+                sw1 = sp[0]; sw2 = sp[1];
+                have_sw = 1;
+            }
+            if (!have_sw || (sw1 == 0x90u && sw2 == 0x00u)) {
+                const uint8_t *ap = radio_qmi_find_tlv(data, len, 0x11u, &attr_len);
+                if (ap && modem_parse_uim_file_attrs(ap, attr_len, &rsz, &rcnt, &ftype)) {
+                    attrs_ok = 1;
+                    if (ftype == 2u && rcnt >= 1u && rsz >= 14u && rsz <= 255u) usable = 1;
+                }
+            }
+        }
+        int first_attr = ((c->uim_msisdn_attr_log_mask & (1u << (v & 31u))) == 0u) ? 1 : 0;
+        log_attr = (first_attr || (attempts % 20u) == 0u) ? 1 : 0;
+        c->uim_msisdn_attr_log_mask |= (1u << (v & 31u));
+        if (usable) {
+            c->uim_msisdn_phase = 1u;
+            c->uim_msisdn_record = 1u;
+            c->uim_msisdn_record_size = rsz;
+            c->uim_msisdn_record_count = rcnt;
+            c->uim_msisdn_next_try.QuadPart = qmi_now.QuadPart;
+        } else {
+            modem_uim_msisdn_next_variant_locked(c, &qmi_now, attrs_ok ? 1 : 0);
+        }
+        if (log_attr) {
+            if (attrs_ok) {
+                mlog_str(c, "[UIM] ef_msisdn attr v="); mlog_u32(c, v);
+                mlog_str(c, " rsz="); mlog_u32(c, rsz);
+                mlog_str(c, " rcnt="); mlog_u32(c, rcnt);
+                mlog_str(c, " type="); mlog_u32(c, ftype);
+                if (have_sw) {
+                    mlog_str(c, " sw="); mlog_hex64(c, ((uint32_t)sw1 << 8) | sw2);
+                }
+                if (!usable) mlog_str(c, " unusable");
+            } else {
+                mlog_str(c, "[UIM] ef_msisdn attr fail v="); mlog_u32(c, v);
+                if (have_sw) {
+                    mlog_str(c, " sw="); mlog_hex64(c, ((uint32_t)sw1 << 8) | sw2);
+                }
+                if (!qok) {
+                    mlog_str(c, " qr="); mlog_u32(c, qr);
+                    mlog_str(c, " qe="); mlog_u32(c, qe);
+                }
+            }
+            mlog_str(c, "\r\n");
+        }
+    } else if (src_port == c->uim_port && c->uim_port != 0u &&
+               hdr.msg_id == UIM_MSG_READ_RECORD && c->uim_msisdn_txn != 0u &&
+               hdr.txn_id == c->uim_msisdn_txn) {
+        uint32_t v = (uint32_t)c->uim_msisdn_variant;
+        uint32_t rec = (uint32_t)c->uim_msisdn_record;
+        uint32_t attempts = ++c->uim_msisdn_attempt_count;
+        uint32_t data_len = 0u;
+        uint16_t qr = hdr.qmi_result, qe = hdr.qmi_error;
+        uint16_t sw1 = 0u, sw2 = 0u, sw_len = 0u, rec_len = 0u;
+        int have_sw = 0, result = 0, log_now = 0;
+        c->uim_msisdn_txn = 0u;
+        if (qok) {
+            const uint8_t *sp = radio_qmi_find_tlv(data, len, 0x10u, &sw_len);
+            if (sp && sw_len >= 2u) {
+                sw1 = sp[0]; sw2 = sp[1];
+                have_sw = 1;
+            }
+            const uint8_t *rp = radio_qmi_find_tlv(data, len, 0x11u, &rec_len);
+            if (have_sw && (sw1 != 0x90u || sw2 != 0x00u)) {
+                result = 3; /* card status word error (file missing / locked) */
+            } else if (rp && rec_len >= 2u) {
+                uint16_t dlen = le16(rp);
+                if ((uint32_t)dlen > (uint32_t)(rec_len - 2u)) dlen = (uint16_t)(rec_len - 2u);
+                data_len = dlen;
+                char num[SOCRATES_MSISDN_LEN];
+                if (modem_decode_ef_msisdn(rp + 2u, dlen, num, sizeof(num))) {
+                    result = 1;
+                    if (!c->uim_msisdn_valid) {
+                        memcpy(c->uim_msisdn, num, sizeof(c->uim_msisdn));
+                        c->uim_msisdn[sizeof(c->uim_msisdn) - 1u] = '\0';
+                        c->uim_msisdn_valid = 1u;
+                    }
+                    if (c->msisdn[0] == '\0') {
+                        memcpy(c->msisdn, c->uim_msisdn, sizeof(c->msisdn));
+                        c->msisdn[sizeof(c->msisdn) - 1u] = '\0';
+                    }
+                } else {
+                    result = 2; /* record present but no usable number */
+                }
+            } else {
+                result = 2;
+            }
+        } else {
+            result = 4; /* QMI error */
+        }
+
+        if (result == 1) {
+            c->uim_msisdn_log_mask |= (1u << (v & 31u));
+            mlog_str(c, "[UIM] msisdn present v="); mlog_u32(c, v);
+            mlog_str(c, " rec="); mlog_u32(c, rec);
+            mlog_str(c, " len="); mlog_u32(c, data_len);
+            if (have_sw) {
+                mlog_str(c, " sw="); mlog_hex64(c, ((uint32_t)sw1 << 8) | sw2);
+            }
+            mlog_str(c, "\r\n");
+        } else if (result == 2 && rec < (uint32_t)c->uim_msisdn_record_count && rec < 4u) {
+            /* Try the next record of the same file immediately. */
+            c->uim_msisdn_record = (uint8_t)(rec + 1u);
+            c->uim_msisdn_next_try.QuadPart = qmi_now.QuadPart;
+        } else {
+            int first = ((c->uim_msisdn_log_mask & (1u << (v & 31u))) == 0u) ? 1 : 0;
+            log_now = (first || (attempts % 20u) == 0u) ? 1 : 0;
+            c->uim_msisdn_log_mask |= (1u << (v & 31u));
+            if (log_now) {
+                mlog_str(c, "[UIM] msisdn ");
+                if (result == 2) mlog_str(c, "empty");
+                else mlog_str(c, "read fail");
+                mlog_str(c, " v="); mlog_u32(c, v);
+                mlog_str(c, " rec="); mlog_u32(c, rec);
+                if (result == 2) {
+                    mlog_str(c, " len="); mlog_u32(c, data_len);
+                    mlog_str(c, " rcnt="); mlog_u32(c, c->uim_msisdn_record_count);
+                }
+                if (have_sw) {
+                    mlog_str(c, " sw="); mlog_hex64(c, ((uint32_t)sw1 << 8) | sw2);
+                }
+                if (result == 4) {
+                    mlog_str(c, " qr="); mlog_u32(c, qr);
+                    mlog_str(c, " qe="); mlog_u32(c, qe);
+                }
+                mlog_str(c, "\r\n");
+            }
+            modem_uim_msisdn_next_variant_locked(c, &qmi_now, result == 2 ? 1 : 0);
         }
     } else if (src_port == c->uim_port && c->uim_port != 0u && hdr.msg_id == RADIO_UIM_GET_SLOTS_STATUS && qok) {
         radio_uim_slots_carriers sc;
@@ -2255,12 +2601,14 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
 #define MODEM_DMS_BIND_TIMEOUT_100NS  30000000LL  /* 3 s */
 #define MODEM_DMS_BIND_RETRY_100NS    50000000LL  /* 5 s */
 #define MODEM_DMS_QUERY_PERIOD_100NS  30000000LL  /* 3 s */
-
-/* Keep the QMI DMS client bound to the active SIM's subscription so Get MSISDN
- * (which has no per-request subscription TLV) returns that SIM's number.
- * A bind is only attempted once the active USIM application is ready and its
- * gateway-primary session is provisioned to the active physical slot.  The
- * 4-byte 1-based TLV form is tried first, then the legacy 1-byte 0-based form. */
+/* Keep the QMI DMS client bound to the primary UIM GW subscription.  This
+ * driver has one primary-gw-provisioning session and moves it to the active
+ * physical slot, so DMS must stay on subscription 1 (binding it to 2 on SIM2
+ * points at a secondary UIM session that was never provisioned and returns
+ * qe=37 UimUninitialized).  A bind is only attempted once the active USIM
+ * application is ready and its gateway-primary session is provisioned to the
+ * active physical slot.  The 4-byte 1-based TLV form is tried first, then the
+ * legacy 1-byte 0-based form. */
 static void modem_dms_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
 {
     if (!c || !c->dms_port || !now) return;
@@ -2268,18 +2616,25 @@ static void modem_dms_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
     uint32_t target = 0u;
     int uim_ready = 0;
     int need_bind = 0, need_query = 0;
+    int need_uim = 0, uim_timeout_log = 0;
     uint8_t bind_mode = 0u;
     int log_timeout = 0;
     int wait_log = 0;
     uint16_t uim_gw_snap = 0xffffu;
     uint8_t uim_app_snap = 0u;
     uint8_t timeout_mode = 0u;
+    uint8_t uim_variant = 0u, uim_timeout_variant = 0u;
+    uint8_t uim_phase = 0u, uim_record = 0u;
+    uint16_t uim_record_size = 0u;
     KIRQL irql;
 
     KeAcquireSpinLock(&c->status_lock, &irql);
     target = ((c->selected_slot_idx < 2u) ? c->selected_slot_idx : 0u) + 1u;
     if (target != c->dms_sub_target) {
         c->dms_sub_target = target;
+        c->dms_sub_bound = 0u;
+        c->dms_bind_mode = 0u;
+        c->dms_bind_unknown = 0u;
         c->dms_bind_txn = 0u;
         c->dms_bind_txn_sub = 0u;
         c->dms_msisdn_txn = 0u;
@@ -2292,6 +2647,19 @@ static void modem_dms_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
         c->dms_wait_logged = 0u;
         c->dms_msisdn_have_result = 0u;
         memset(c->msisdn, 0, sizeof(c->msisdn));
+        c->uim_msisdn_txn = 0u;
+        c->uim_msisdn_valid = 0u;
+        c->uim_msisdn[0] = '\0';
+        c->uim_msisdn_variant = 0u;
+        c->uim_msisdn_phase = 0u;
+        c->uim_msisdn_record = 0u;
+        c->uim_msisdn_record_size = 0u;
+        c->uim_msisdn_record_count = 0u;
+        c->uim_msisdn_attempt_count = 0u;
+        c->uim_msisdn_log_mask = 0u;
+        c->uim_msisdn_attr_log_mask = 0u;
+        c->uim_msisdn_sent_at.QuadPart = 0;
+        c->uim_msisdn_next_try.QuadPart = 0;
     }
     uim_gw_snap = c->status.uim_gw_pri;
     uim_app_snap = (uint8_t)c->status.uim_app_state;
@@ -2304,7 +2672,7 @@ static void modem_dms_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
         wait_log = 1;
     }
     if (uim_ready) {
-        if (c->dms_sub_bound != target || c->dms_bind_unknown != 0u) {
+        if (c->dms_sub_bound != MODEM_DMS_SUB_PRIMARY || c->dms_bind_unknown != 0u) {
             if (c->dms_bind_txn != 0u) {
                 if (now->QuadPart - c->dms_bind_sent_at.QuadPart > MODEM_DMS_BIND_TIMEOUT_100NS) {
                     uint8_t m = c->dms_bind_mode & 1u;
@@ -2326,31 +2694,64 @@ static void modem_dms_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
             }
         }
         if (c->dms_bind_unknown == 0u &&
-            ((c->dms_sub_bound == target) ||
-             (target == 1u && c->dms_sub_bound == 0u && (c->dms_bind_fail_mask & 3u) == 3u))) {
+            ((c->dms_sub_bound == MODEM_DMS_SUB_PRIMARY) ||
+             (c->dms_sub_bound == 0u && (c->dms_bind_fail_mask & 3u) == 3u))) {
             if (now->QuadPart >= c->dms_msisdn_next_query.QuadPart) {
                 need_query = 1;
                 c->dms_msisdn_next_query.QuadPart = now->QuadPart + MODEM_DMS_QUERY_PERIOD_100NS;
+            }
+        }
+        if (c->uim_port != 0u) {
+            if (c->uim_msisdn_txn != 0u) {
+                if (now->QuadPart - c->uim_msisdn_sent_at.QuadPart > MODEM_UIM_TIMEOUT_100NS) {
+                    uint8_t v = c->uim_msisdn_variant;
+                    uint32_t attempts = ++c->uim_msisdn_attempt_count;
+                    c->uim_msisdn_txn = 0u;
+                    modem_uim_msisdn_next_variant_locked(c, now, 0);
+                    if (((c->uim_msisdn_log_mask & (1u << (v & 31u))) == 0u) ||
+                        (attempts % 20u) == 0u) {
+                        c->uim_msisdn_log_mask |= (1u << (v & 31u));
+                        uim_timeout_log = 1;
+                        uim_timeout_variant = v;
+                    }
+                }
+            } else if (!need_query && c->uim_msisdn_valid == 0u && c->msisdn[0] == '\0' &&
+                       c->dms_msisdn_txn == 0u &&
+                       (c->dms_msisdn_fail_count > 0u ||
+                        (c->dms_msisdn_have_result && !c->dms_msisdn_last_present) ||
+                        ((c->dms_bind_fail_mask & 3u) == 3u &&
+                         c->dms_sub_bound != MODEM_DMS_SUB_PRIMARY)) &&
+                       now->QuadPart >= c->uim_msisdn_next_try.QuadPart) {
+                need_uim = 1;
+                uim_variant = c->uim_msisdn_variant;
+                uim_phase = c->uim_msisdn_phase;
+                uim_record = c->uim_msisdn_record;
+                uim_record_size = c->uim_msisdn_record_size;
             }
         }
     }
     KeReleaseSpinLock(&c->status_lock, irql);
 
     if (wait_log) {
-        mlog_str(c, "[DMS] wait uim sub="); mlog_u32(c, target);
+        mlog_str(c, "[DMS] wait uim slot="); mlog_u32(c, target);
         mlog_str(c, " app="); mlog_u32(c, uim_app_snap);
         mlog_str(c, " gw="); mlog_u32(c, uim_gw_snap);
         mlog_str(c, "\r\n");
     }
     if (log_timeout) {
-        mlog_str(c, "[DMS] bind timeout sub="); mlog_u32(c, target);
+        mlog_str(c, "[DMS] bind timeout sub="); mlog_u32(c, MODEM_DMS_SUB_PRIMARY);
+        mlog_str(c, " slot="); mlog_u32(c, target);
         mlog_str(c, " mode="); mlog_str(c, timeout_mode ? "1B" : "4B");
+        mlog_str(c, "\r\n");
+    }
+    if (uim_timeout_log) {
+        mlog_str(c, "[UIM] msisdn timeout v="); mlog_u32(c, uim_timeout_variant);
         mlog_str(c, "\r\n");
     }
 
     if (need_bind) {
         uint16_t txn = 0u;
-        if (send_qmi_dms_bind_subscription(c, target, bind_mode, &txn)) {
+        if (send_qmi_dms_bind_subscription(c, MODEM_DMS_SUB_PRIMARY, bind_mode, &txn)) {
             KeAcquireSpinLock(&c->status_lock, &irql);
             if (c->dms_sub_target == target) {
                 c->dms_bind_txn = txn;
@@ -2367,6 +2768,36 @@ static void modem_dms_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
             if (c->dms_sub_target == target) {
                 c->dms_msisdn_txn = txn;
             }
+            KeReleaseSpinLock(&c->status_lock, irql);
+        }
+    }
+    if (need_uim) {
+        static const uint8_t usim_path[4] = {0x00u, 0x3Fu, 0xFFu, 0x7Fu};
+        static const uint8_t telecom_path[4] = {0x00u, 0x3Fu, 0x10u, 0x7Fu};
+        static const uint8_t gsm_path[4] = {0x00u, 0x3Fu, 0x20u, 0x7Fu};
+        uint32_t pv = (uint32_t)uim_variant % 3u;
+        const uint8_t *path = (pv == 0u) ? usim_path : ((pv == 1u) ? telecom_path : gsm_path);
+        uint8_t session = (uim_variant >= 3u)
+            ? (uint8_t)((target == 2u) ? 7u : 6u) : 0u;
+        uint16_t txn = 0u;
+        int sent;
+        if (uim_phase == 1u && uim_record >= 1u && uim_record_size >= 14u) {
+            sent = send_qmi_uim_read_record(c, session, path, 4u, UIM_EF_MSISDN,
+                                            uim_record, uim_record_size, &txn);
+        } else {
+            sent = send_qmi_uim_get_file_attributes(c, session, path, 4u, UIM_EF_MSISDN, &txn);
+        }
+        if (sent) {
+            KeAcquireSpinLock(&c->status_lock, &irql);
+            if (c->uim_msisdn_txn == 0u &&
+                ((c->selected_slot_idx < 2u ? c->selected_slot_idx + 1u : 1u) == target)) {
+                c->uim_msisdn_txn = txn;
+                c->uim_msisdn_sent_at = *now;
+            }
+            KeReleaseSpinLock(&c->status_lock, irql);
+        } else {
+            KeAcquireSpinLock(&c->status_lock, &irql);
+            c->uim_msisdn_next_try.QuadPart = now->QuadPart + 50000000LL;
             KeReleaseSpinLock(&c->status_lock, irql);
         }
     }
@@ -3290,6 +3721,19 @@ restart_mpss:;
         c->dms_bind_sent_at.QuadPart = 0;
         c->dms_bind_next_try.QuadPart = 0;
         c->dms_msisdn_next_query.QuadPart = 0;
+        c->uim_msisdn_txn = 0u;
+        c->uim_msisdn_valid = 0u;
+        c->uim_msisdn[0] = '\0';
+        c->uim_msisdn_variant = 0u;
+        c->uim_msisdn_phase = 0u;
+        c->uim_msisdn_record = 0u;
+        c->uim_msisdn_record_size = 0u;
+        c->uim_msisdn_record_count = 0u;
+        c->uim_msisdn_attempt_count = 0u;
+        c->uim_msisdn_log_mask = 0u;
+        c->uim_msisdn_attr_log_mask = 0u;
+        c->uim_msisdn_sent_at.QuadPart = 0;
+        c->uim_msisdn_next_try.QuadPart = 0;
         KeReleaseSpinLock(&c->status_lock, irql);
         sleep_ms(2000u);
         if (InterlockedCompareExchange(&c->stop_flag, 0, 0) == 0) goto restart_mpss;
@@ -4921,6 +5365,9 @@ static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STA
         c->status.home_net_name[0] = '\0';
         memset(c->msisdn, 0, sizeof(c->msisdn));
         c->dms_sub_target = target + 1u;
+        c->dms_sub_bound = 0u;
+        c->dms_bind_mode = 0u;
+        c->dms_bind_unknown = 0u;
         c->dms_bind_txn = 0u;
         c->dms_bind_txn_sub = 0u;
         c->dms_msisdn_txn = 0u;
@@ -4932,6 +5379,19 @@ static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STA
         c->dms_msisdn_last_qe = 0u;
         c->dms_wait_logged = 0u;
         c->dms_msisdn_have_result = 0u;
+        c->uim_msisdn_txn = 0u;
+        c->uim_msisdn_valid = 0u;
+        c->uim_msisdn[0] = '\0';
+        c->uim_msisdn_variant = 0u;
+        c->uim_msisdn_phase = 0u;
+        c->uim_msisdn_record = 0u;
+        c->uim_msisdn_record_size = 0u;
+        c->uim_msisdn_record_count = 0u;
+        c->uim_msisdn_attempt_count = 0u;
+        c->uim_msisdn_log_mask = 0u;
+        c->uim_msisdn_attr_log_mask = 0u;
+        c->uim_msisdn_sent_at.QuadPart = 0;
+        c->uim_msisdn_next_try.QuadPart = 0;
         KeReleaseSpinLock(&c->status_lock, irql);
         c->sms_inited = 0;
         c->sms_init_fail_logged = 0;
@@ -5232,7 +5692,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v1.5 SMS+MSISDN+SIMBIND START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v1.6 SMS+MSISDN+PRIMARYSUB+UIM START ===\r\n");
     mlog_flush(c);
 
     HANDLE th = NULL;
