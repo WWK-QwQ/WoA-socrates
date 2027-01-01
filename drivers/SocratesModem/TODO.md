@@ -23,3 +23,16 @@
 2. **IPA GSI 中断驱动 RX**：接入 IPA GSI 中断通知替代忙轮询，进一步拉升峰值吞吐并降低待机唤醒。
 3. **IPv6 双栈支持**：在 `SocratesModemDrv.c` 增加第二路 WDS IPv6（`IP_FAMILY = 6`）拨号并通过 `MBIM_CID_IP_CONFIGURATION` 原生透传 IPv6 前缀/网关/DNS。
 4. **GNSS / GPS（QMI LOC `0x10`）**：`SocratesModem.sys` 已发现并就绪 `LOC (16)` 服务，后续可独立挂载 Windows 位置传感器驱动。
+
+---
+
+## P3 — 原生短信 SMS（已实现，卡2 MSISDN 收尾中）
+
+- [x] `SocratesModem.sys`：QMI WMS（service `0x05`）客户端，支持 RAW_SEND / RAW_READ / DELETE / LIST_MESSAGES / MT 通知；WMS 按活动槽位订阅绑定。
+- [x] 双卡 MSISDN：QMI DMS `Get MSISDN`（始终绑定 primary 订阅）与 UIM `EF_MSISDN` 兜底读取（`GET_FILE_ATTRIBUTES` + `READ_RECORD`）；`SUBSCRIBER_READY_STATUS` 上报真实号码，日志不打印号码。
+- [x] `SocratesNet.sys`：MBIM `UUID_SMS` 与 SMS CID 1..5、ReadyStatus 变化通知与切槽后补发。
+- [x] 卡1 真机验证：接收、发送（`MBIM SMS_SEND` → QMI `WMS RAW_SEND`）和真实 SIM MSISDN 读取。
+- [x] 离线验证：真实 libmbim 解析器（MSISDN/slots）、EF_MSISDN BCD 解码与 UIM 请求字节测试全部通过。
+- [ ] 卡2 真机复测：a7 将 DMS 改为始终绑定 primary（此前绑定 secondary 导致 `qe=37 UimUninitialized`）并启用 UIM 兜底，等待验证。
+- [ ] SIM 无 `EF_MSISDN` 时的 Chat 0.0.58.0 兼容方案（占位号码 / 手动配置 / 新版 SMS 应用）待用户选择。
+- [ ] IMS/VoLTE 语音（不在当前目标内）。

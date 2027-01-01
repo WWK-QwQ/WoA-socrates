@@ -1,5 +1,17 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.6` / `SocratesNet v3.1.5.0`)
+
+* `SocratesModem.sys` v1.6 adds a QMI **WMS** (service `0x05`) client and reads the
+  subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
+  subscription) with a QMI **UIM EF_MSISDN** fallback (`GET_FILE_ATTRIBUTES` +
+  `READ_RECORD`).
+* `SocratesNet.sys` v3.1.5.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
+  and implements MBIM SMS CID 1..5; `SUBSCRIBER_READY_STATUS` carries the real SIM MSISDN.
+* Card 1 has been verified on device for MT receive, MO send and MSISDN reporting; card 2
+  MSISDN handling (DMS primary subscription / UIM fallback) is under verification.
+* IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
+
 ## Live 5G NR SA + IPA v5.5 + Windows 11 ARM64 NDIS 6.30 Adapter (2026-12-16)
 
 End-to-end 5G cellular networking is live and hardware-verified on Redmi K60 Pro
