@@ -1,21 +1,29 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.7` / `SocratesNet v3.1.6.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v1.8` / `SocratesNet v3.1.7.0`)
 
-* `SocratesModem.sys` v1.7 adds a QMI **WMS** (service `0x05`) client and reads the
+* `SocratesModem.sys` v1.8 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
   subscription) with a QMI **UIM EF_MSISDN** fallback (`GET_FILE_ATTRIBUTES` +
   `READ_RECORD`). It also supports optional per-slot registry fallbacks
   `FallbackMsisdn1`/`FallbackMsisdn2` (REG_SZ, off by default, never logged).
-* `SocratesNet.sys` v3.1.6.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
+* WMS binds to the primary subscription (0) and is initialized only after the UIM app is
+  ready and its primary-gw session is mapped to the active slot (the same gate as DMS).
+  Cached WMS state is dropped when the UIM gateway mapping, slot or UIM readiness changes.
+  RAW_SEND retries QMI `qr=1 qe=52/53` rejections up to 8 times (800ms gap).
+* `SocratesNet.sys` v3.1.7.0 advertises **UUID_SMS** (`533fbeeb-14fe-4467-9f90-33a223e56c3f`)
   and implements MBIM SMS CID 1..5; `SUBSCRIBER_READY_STATUS` carries the real SIM MSISDN.
 * Card 1 has been verified on device for MT receive, MO send and MSISDN reporting.
-  Card 2 DMS primary binding (sub=1) and the UIM EF_MSISDN fallback both work, but the
-  test SIM2 has two empty EF_MSISDN records (28 bytes each), so it has no stored MSISDN;
+  Card 2 DMS primary binding (sub=1) and the UIM EF_MSISDN fallback both work, and the
+  test SIM2's two EF_MSISDN records (28 bytes each) are empty, so it has no stored MSISDN;
   `FallbackMsisdn2` can provide a real number or an explicitly accepted placeholder.
-* WMS now drops a transient NV-storage fallback and re-initializes for UIM once the UIM
-  is ready again (`[SMS] WMS reinit UIM`); this fix is included in the a8 test build
-  pending device verification.
+* a8 device test: `FallbackMsisdn2` worked (Windows reported 1 telephone number and Chat
+  issued SMS_SEND), but sending failed with QMI `[SMS] send failed qr=1 qe=52` on SIM2 and
+  `qe=53` after switching back to card1, with no retry lines; WMS had initialized with
+  `sub=1` before `PROVISION_GW slot=2`. a9 fixes the WMS binding/gate and the retry
+  condition; device verification is pending.
+* WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
+  ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
 
 ## Live 5G NR SA + IPA v5.5 + Windows 11 ARM64 NDIS 6.30 Adapter (2026-12-16)
