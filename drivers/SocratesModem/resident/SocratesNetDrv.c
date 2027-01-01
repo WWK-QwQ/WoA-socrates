@@ -113,6 +113,8 @@ typedef struct _SNET_DEVICE_CTX {
     uint32_t                LastMnc;
     char                    LastMsisdn[SOCRATES_MSISDN_LEN];
     uint32_t                LastSlotState[2];
+    LARGE_INTEGER           ReadyRetryAt;
+    uint8_t                 ReadyRetryPending;
 
     /* Stats */
     volatile LONG64         TxPackets;
@@ -1519,6 +1521,8 @@ static VOID SnetWorkerRoutine(PVOID ctx)
             SOCRATES_WWAN_STATE st;
             if (SnetCallModemCtrl(d, SOCRATES_WWAN_CMD_QUERY_STATE, &st)) {
                 uint8_t info[512];
+                LARGE_INTEGER ready_now;
+                KeQuerySystemTimePrecise(&ready_now);
                 uint32_t rssi = st.radio_sw_on ? SnetMapRsrpToRssi(st.rsrp_dbm, st.registered) : 99u;
                 for (uint32_t s = 0u; s < 2u; ++s) {
                     uint32_t cur_ss = SnetComputeSlotState(&st, s);
@@ -1537,11 +1541,12 @@ static VOID SnetWorkerRoutine(PVOID ctx)
                 uint32_t eff_sim_ready = (st.sim_ready && carrier_known) ? 1u : 0u;
                 int plmn_changed = (cur_mcc != d->LastMcc || cur_mnc != d->LastMnc);
                 int sim_ready_changed = (eff_sim_ready != d->LastSimReady);
+                int slot_changed = (st.active_slot_idx != d->LastActiveSlot);
                 char cur_msisdn[SOCRATES_MSISDN_LEN];
                 memcpy(cur_msisdn, st.msisdn, sizeof(cur_msisdn));
                 cur_msisdn[sizeof(cur_msisdn) - 1u] = '\0';
                 int msisdn_changed = (memcmp(cur_msisdn, d->LastMsisdn, sizeof(cur_msisdn)) != 0);
-                if (sim_ready_changed || st.active_slot_idx != d->LastActiveSlot ||
+                if (sim_ready_changed || slot_changed ||
                     (eff_sim_ready && (plmn_changed || msisdn_changed))) {
                     d->LastSimReady = eff_sim_ready;
                     d->LastActiveSlot = st.active_slot_idx;
@@ -1551,11 +1556,21 @@ static VOID SnetWorkerRoutine(PVOID ctx)
                     uint32_t l = SnetBuildReadyStatus(&st, info, sizeof(info));
                     SnetSendUnsolicited(d, kUuidBasicConnect, MBIM_CID_SUBSCRIBER_READY_STATUS, info, l);
                     SnetLogReadyInfo(d, "ntf", &st, info, l);
+                    if (sim_ready_changed || slot_changed) {
+                        d->ReadyRetryPending = 1u;
+                        d->ReadyRetryAt.QuadPart = ready_now.QuadPart + 20000000LL; /* 2 s */
+                    }
                     if (msisdn_changed || sim_ready_changed) {
                         SnetLogStr(d, "[MBIM] MSISDN ");
                         SnetLogStr(d, cur_msisdn[0] ? "present" : "empty");
                         SnetLogStr(d, "\r\n");
                     }
+                }
+                if (d->ReadyRetryPending && ready_now.QuadPart >= d->ReadyRetryAt.QuadPart) {
+                    d->ReadyRetryPending = 0u;
+                    uint32_t l = SnetBuildReadyStatus(&st, info, sizeof(info));
+                    SnetSendUnsolicited(d, kUuidBasicConnect, MBIM_CID_SUBSCRIBER_READY_STATUS, info, l);
+                    SnetLogReadyInfo(d, "ntf2", &st, info, l);
                 }
                 if (st.registered != d->LastRegistered || st.radio_sw_on != d->LastRadioOn || (st.registered && plmn_changed)) {
                     d->LastRegistered = st.registered;
@@ -2096,7 +2111,7 @@ static NTSTATUS SnetDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&d->WorkerThread, NULL);
     ZwClose(th);
 
-    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.1.2.0 SMS+MSISDN START ===\r\n");
+    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.1.3.0 SMS+MSISDN START ===\r\n");
     SnetLogFlush(d);
     return STATUS_SUCCESS;
 }

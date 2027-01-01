@@ -4343,7 +4343,8 @@ static int wms_list_request(SOCRATES_MODEM_CTX *c, uint32_t storage, uint8_t tag
 static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
 {
     uint8_t tlvs[128];
-    uint8_t zero = 0u, one = 1u;
+    uint8_t one = 1u;
+    uint8_t wms_sub = (c->selected_slot_idx < 2u) ? (uint8_t)c->selected_slot_idx : 0u;
     uint32_t tlen, rlen = 0u;
     uint16_t qr = 0xffffu, qe = 0xffffu;
     int fail_step = 0;
@@ -4356,11 +4357,19 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
         if (c->sms_init_retry.QuadPart != 0 && now.QuadPart < c->sms_init_retry.QuadPart) return 0;
     }
 
-    /* 1. Bind WMS to the primary subscription (best effort). */
-    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &zero, 1u);
+    /* 1. Bind WMS to the active logical subscription (0=Primary, 1=Secondary, best effort).
+     *    Spacewar reference re-binds WMS after switching SIM slots; keeping it on
+     *    Primary would make SIM2 SMS operations target SIM1's subscription. */
+    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &wms_sub, 1u);
     fail_step = 1;
     (void)modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_BIND_SUB, tlvs, tlen, rx, &rlen,
                               2000u, &qr, &qe);
+    if (qr != 0u || qe != 0u) {
+        mlog_str(c, "[SMS] WMS bind sub="); mlog_u32(c, wms_sub);
+        mlog_str(c, " fail qr="); mlog_u32(c, qr);
+        mlog_str(c, " qe="); mlog_u32(c, qe);
+        mlog_str(c, "\r\n");
+    }
     /* 2. Claim primary WMS client (best effort). */
     tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &one, 1u);
     fail_step = 2;
@@ -4444,6 +4453,7 @@ static int wms_ensure_init_locked(SOCRATES_MODEM_CTX *c, uint8_t *rx)
     c->sms_init_retry.QuadPart = 0;
     mlog_str(c, "[SMS] WMS ready storage=");
     mlog_str(c, c->sms_storage == WMS_STORAGE_NV ? "NV" : "UIM");
+    mlog_str(c, " sub="); mlog_u32(c, wms_sub);
     mlog_str(c, "\r\n");
     mlog_flush(c);
     return 1;
@@ -5158,7 +5168,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v1.3 SMS+MSISDN+DMSBIND START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v1.4 SMS+MSISDN+SIMBIND START ===\r\n");
     mlog_flush(c);
 
     HANDLE th = NULL;
