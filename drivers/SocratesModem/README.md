@@ -1,6 +1,6 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.4` / `SocratesNet v3.2.3.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.5` / `SocratesNet v3.2.4.0`)
 
 * `SocratesModem.sys` v2.1 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
@@ -98,6 +98,24 @@
   and SIM2 (slot 1 / CUCC) plus `MT read` entries for received messages. Native
   SMS now works end to end on 5G NR SA for both cards; `ImsEnable` remains opt-in
   (default 0) in this build.
+* a16 fixes the "old messages are re-received on every boot / SIM switch" bug reported
+  on 2027-01-03. Two gaps caused it: (1) a15 never called QMI WMS Modify Tag (0x0023),
+  so every received message stayed tagged MT_NOT_READ in UIM storage; each boot or
+  slot switch, MBIM `SMS_READ(flag=NEW)` returned the same old records as new.
+  (2) For stored MT messages a15 emitted both an unsolicited `SMS_READ` (carrying the
+  full PDU) and `SMS_MESSAGE_STORE_STATUS`; per MBIM, stored messages are announced
+  with StoreStatus only and the host reads them by index. a16 now marks every
+  still-unread message as read after the host reads it (`SMS_READ` flag INDEX or list;
+  WMS Modify Tag failure/timeout is logged, and a timeout aborts remaining marks for
+  that read), announces stored MT messages with StoreStatus only (class 0/transfer
+  route keeps the `SMS_READ` notification), and skips stored messages whose tag is
+  already read. New logs: `[SMS] MT idx=... tag=...`, `[SMS] read flag=... new=...
+  marked=...`, `[SMS] mark read idx=... qr=... qe=...`, `[MBIM SMS] read flag=...`,
+  `[MBIM SMS] store flag=... idx=...`. Modify Tag updates the SMS read-state in UIM
+  storage, not a UFS NV item. Versions v2.5 / v3.2.4.0; new host test
+  `woa-part/sms-tag-test` passes; device verification pending. The first boot after
+  installing a16 may replay messages still tagged unread once, then they are marked
+  read.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.

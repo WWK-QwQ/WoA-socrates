@@ -26,7 +26,7 @@
 
 ---
 
-## P3 — 原生短信 SMS（a15 真机验证通过）
+## P3 — 原生短信 SMS（a15 真机验证通过；a16 修复旧短信重复待验）
 
 - [x] `SocratesModem.sys`：QMI WMS（service `0x05`）客户端，支持 RAW_SEND / RAW_READ / DELETE / LIST_MESSAGES / MT 通知；WMS 绑定 primary 订阅并等待 UIM 主网关会话就绪。
 - [x] 双卡 MSISDN：QMI DMS `Get MSISDN`（始终绑定 primary 订阅）与 UIM `EF_MSISDN` 兜底读取（`GET_FILE_ATTRIBUTES` + `READ_RECORD`）；`SUBSCRIBER_READY_STATUS` 上报真实号码，日志不打印号码。
@@ -52,14 +52,5 @@
 - [x] a15 真机验证（2027-01-03）：v2.4/v3.2.3.0、`ImsEnable=1`、已删除 `SmsForceLte` 并完整重启。5G NR SA（`nas=1/2/1 rat=12`、`ratifs=12`）：两个 `PDP_ACTIVATE` 均被接受（`pidx=2/4 ptype=65535`），两个订阅分别在 WDS 端口 8/9 建链并 `activation ok ... family=6`（IPv6）；IMSA 返回 `reg=2 sms=2`；发送日志 `[IMS] SMS transport sub=0 reg=2 sms=2 ... nr=1 sms_on_ims=1`、`[SMS] raw send ok len=15 ref=53 rat=12 nrat=1 ratifs=12 ims=1`。Net 日志在卡1（slot 0/CMCC）与卡2（slot 1/CUCC）均有 `SMS_SEND result=0 outlen=4` 及 `MT read` 接收记录。用户确认 5G 下两张卡均可收发。
 - [x] a15 无需 LTE 对照：5G 下两张卡已收发成功，`SmsForceLte` 未再启用；后续仍可把它当作可逆 LTE 排查/回退开关。
 - [x] 依据 a15 结果（2027-01-03）：IMS 注册成功且 `sms_on_ims=1`，Modem 内置 IMS 路径成立；a14 的 profile 误拒与 IPA/DPM/NAS 时序是最后两个阻塞点，5G NR SA 下卡1、卡2 均可收发短信。
-- [x] 无需再评估主机 IMS/SIP 路径：Modem 内置 IMS 已可用；主机 SIP/语音仍不在本目标内。
-  后续线索：LM940 QMI 文档确认 RAW_SEND 省略 TLV 0x13 时 "WMS uses IMS whenever possible"；
-  Qualcomm NV 项 `/nv/item_files/modem/mmode/sms_domain_pref`（00=不允许 IMS，01=IMS 优先）
-  控制短信域偏好，但写 NV 与项目“零 UFS NV 写入”原则冲突，需单独评估；部分 5G SA 网络只支持
-  SMS over NAS，常见做法是回落到 LTE 或屏蔽 5G SA 频段。可逆 LTE 对照方案：NAS Set System
-  Selection Preference (0x0033) TLV 0x11 Mode Preference（u16，LTE=0x10）+ TLV 0x17
-  Change Duration 0（until next power cycle）；NAS Get System Info (0x004D) TLV 0x38 LTE
-  SMS Domain（0=NoSMS、1=IMS、2=1X、3=3GPP）可用于确认 Modem 当前短信域。
-- [x] a14 线索（已由 a15 验证）：Modem 内置 IMS 需要 AP 发布 QMI_IMSDCM 0x0302 并响应 PDP_ACTIVATE（UniXNU QcomSdx70Baseband 的 `XiguaImsDcmBearer.inc`/`QcomModemWdsSession.h`；Windows 侧见 frost-1256/spacewar-modem 的 `epiimsd`）。iOS 侧 SMS/IMS 还依赖闭源 CommCenter，无法直接移植。
-- [ ] 可选后续：若将 `ImsEnable` 默认开启（当前为 opt-in，默认 0）或继续改进 SMS App/占位号体验，另行确认后再做。
-- [ ] IMS/VoLTE 语音（不在当前目标内）。
+- [x] a16 修复旧短信重复接收（2027-01-03）：a15 从未调用 QMI WMS Modify Tag（0x0023），收到的短信在 UIM 中一直是未读（MT_NOT_READ），每次启动/切卡 `SMS_READ(flag=NEW)` 都把同一批旧短信当新消息返回；此外存储类 MT 同时发了带 PDU 的 `SMS_READ` 非请求通知和 StoreStatus，可能重复处理。a16 新增 WMS Modify Tag：主机读取（INDEX 或列表）后，把仍为未读的记录标为已读（失败/超时记 `mark read idx=... qr/qe`，超时中止本批剩余标记）；存储类 MT 只发 StoreStatus（Class 0 transfer-route 仍发 SMS_READ），WMS 指示读 tag 后已读的旧消息不再通知；增加 `[SMS] MT idx/tag`、`[SMS] read ... new/marked/markfail`、`[MBIM SMS] read/store` 日志。版本 v2.5 / v3.2.4.0；主机仿真测试 `woa-part/sms-tag-test`（Modify Tag TLV、NEW/INDEX/ALL 标记、超时中止、只发 StoreStatus、Class 0 仍发 READ）全部通过。
+- [ ] a16 真机验证：安装 a16（v2.5/v3.2.4.0，保留 `ImsEnable=1`、不设 `SmsForceLte`）后先完整重启一次（旧短信可能因仍未读而补投一次），再完整重启/切卡验证不再重复；同时验证 5G 下卡1/卡2 新短信仍能收到与发送，日志应出现 `[SMS] MT idx=... tag=1` → `[MBIM SMS] store flag=2 idx=...` → `[MBIM SMS] read flag=1 count=1` → `[SMS] read flag=1 count=1 new=1 marked=1`。若新短信收不到（仅 StoreStatus 不够），改回同时发 SMS_READ 通知并保留已读标记；若 `mark read` 报错或 marked=0，按 qr/qe 继续处理。
