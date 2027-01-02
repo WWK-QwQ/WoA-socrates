@@ -260,6 +260,7 @@ typedef struct {
     uint8_t  pdp_id;
     uint8_t  ip_family;       /* 4 or 6 */
     uint8_t  profile;
+    uint16_t profile_type;    /* IMSDCM profile type; 0 or 0xFFFF */
     uint8_t  state;           /* IMSDCM_STATE_* */
     uint8_t  connection;      /* last WDS connection status */
     uint8_t  ip_ascii_len;
@@ -2526,7 +2527,10 @@ static int ims_wds_send(SOCRATES_MODEM_CTX *c, SOCRATES_IMS_SESSION *s, uint16_t
     s->pending_txn = txn;
     s->pending_msg = msg;
     s->deadline.QuadPart = now.QuadPart + (LONGLONG)timeout_ms * 10000LL;
-    int ok = qrtr_emit(c, QRTR_TYPE_DATA, PORT_IMSWDS, c->wds_node, c->wds_port, req, 7u + tlen);
+    /* Each IMS subscription needs its own QMI WDS client (the QRTR local
+     * port identifies the client), otherwise the two BIND_SUB/MUX states
+     * overwrite each other when the modem activates both SIMs. */
+    int ok = qrtr_emit(c, QRTR_TYPE_DATA, PORT_IMSWDS + s->slot, c->wds_node, c->wds_port, req, 7u + tlen);
     if (!ok) {
         s->pending_txn = 0u;
         s->pending_msg = 0u;
@@ -2773,6 +2777,17 @@ static void ims_wds_rx(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint32_t src_po
     }
 }
 
+/* Embedded IMS PDNs need the IPA/DPM data port, and WDS START needs NAS
+ * registration.  The modem sends IMSDCM at boot before either is ready. */
+static int ims_data_port_ready(SOCRATES_MODEM_CTX *c)
+{
+    if (!c) return 0;
+    if (!c->wwan_dpm_opened) return 0;
+    if (!c->ipa || !c->ipa->gsi_ready) return 0;
+    if (c->status.nas_reg_state != 1u) return 0;
+    return 1;
+}
+
 static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint32_t src_port,
                                   const uint8_t *data, uint32_t size)
 {
@@ -2804,7 +2819,9 @@ static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint
         uint32_t apn_type = le32(p + 1u + apn_len);
         uint32_t rat = le32(p + 1u + apn_len + 4u);
         uint32_t fam = le32(p + 1u + apn_len + 8u);
-        uint32_t profile = le32(p + 1u + apn_len + 12u);
+        uint32_t profile_raw = le32(p + 1u + apn_len + 12u);
+        uint32_t profile_idx = profile_raw & 0xffffu;
+        uint32_t profile_type = (profile_raw >> 16) & 0xffffu;
         uint32_t seq = 0u, sub = 0u, sim_slot = 0u, inst = 1u;
         int have_seq = 0, have_sub = 0, have_slot = 0, have_inst = 0;
         p = radio_qmi_find_tlv(data, size, 0x10u, &l);
@@ -2823,7 +2840,9 @@ static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint
         mlog_str(c, " type="); mlog_u32(c, apn_type);
         mlog_str(c, " rat="); mlog_u32(c, rat);
         mlog_str(c, " fam="); mlog_u32(c, fam);
-        mlog_str(c, " prof="); mlog_u32(c, profile);
+        mlog_str(c, " prof="); mlog_u32(c, profile_raw);
+        mlog_str(c, " pidx="); mlog_u32(c, profile_idx);
+        mlog_str(c, " ptype="); mlog_u32(c, profile_type);
         mlog_str(c, " seq="); mlog_u32(c, seq);
         mlog_str(c, " sub="); mlog_u32(c, sub);
         mlog_str(c, " slot="); mlog_u32(c, sim_slot);
@@ -2831,11 +2850,19 @@ static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint
         mlog_str(c, " opt="); mlog_u32(c, (uint32_t)(have_seq | (have_sub << 1) | (have_slot << 2) | (have_inst << 3)));
         mlog_str(c, "\r\n");
 
-        if (profile == 0u || profile > 254u || fam > 1u ||
-            (have_sub && sub > 1u) || (have_slot && sim_slot != sub + 1u) ||
+        if (profile_idx == 0u || profile_idx > 254u ||
+            (profile_type != 0u && profile_type != 0xFFFFu) || fam > 1u ||
+            (have_sub && sub > 1u) || (have_slot && (sim_slot < 1u || sim_slot > 2u)) ||
             (have_inst && (inst < 1u || inst > 3u))) {
+            mlog_str(c, "[IMS] activation rejected: invalid profile/fields\r\n");
+            mlog_flush(c);
             ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 94u);
             return;
+        }
+        if (have_sub && have_slot && sim_slot != sub + 1u) {
+            mlog_str(c, "[IMS] note: subscription/slot differ sub="); mlog_u32(c, sub);
+            mlog_str(c, " slot="); mlog_u32(c, sim_slot);
+            mlog_str(c, " (using subscription)\r\n");
         }
         if (sub >= IMSDCM_MAX_SESSIONS) {
             ims_send_result(c, src_node, src_port, hdr.txn_id, hdr.msg_id, 1u, 48u);
@@ -2844,7 +2871,9 @@ static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint
         SOCRATES_IMS_SESSION *s = &c->ims_sess[sub];
         if (s->used) {
             int same = !s->stopping && s->sequence == seq && s->instance == inst &&
-                       s->profile == (uint8_t)profile && s->ip_family == (fam ? 6u : 4u) &&
+                       s->profile == (uint8_t)profile_idx &&
+                       s->profile_type == (uint16_t)profile_type &&
+                       s->ip_family == (fam ? 6u : 4u) &&
                        s->requester_node == src_node && s->requester_port == src_port;
             if (same) {
                 ims_send_activate_rsp(c, s, hdr.txn_id, 1, 0u);
@@ -2864,7 +2893,8 @@ static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint
         s->slot = (uint8_t)sub;
         s->pdp_id = (uint8_t)(sub + 1u);
         s->ip_family = fam ? 6u : 4u;
-        s->profile = (uint8_t)profile;
+        s->profile = (uint8_t)profile_idx;
+        s->profile_type = (uint16_t)profile_type;
         s->sequence = seq;
         s->instance = inst;
         s->requester_node = src_node;
@@ -2879,7 +2909,18 @@ static void imsdcm_handle_request(SOCRATES_MODEM_CTX *c, uint32_t src_node, uint
         mlog_str(c, " mux="); mlog_u32(c, 5u + sub);
         mlog_str(c, "\r\n");
         mlog_flush(c);
-        if (!ims_wds_step(c, s)) ims_abort_session(c, s, 13u);
+        {
+            LARGE_INTEGER now;
+            KeQuerySystemTimePrecise(&now);
+            s->deadline.QuadPart = now.QuadPart + 30000LL * 10000LL;
+            if (ims_data_port_ready(c)) {
+                if (!ims_wds_step(c, s)) ims_abort_session(c, s, 13u);
+            } else {
+                mlog_str(c, "[IMS] slot="); mlog_u32(c, sub);
+                mlog_str(c, " waiting for IPA/DPM/NAS before IMS WDS\r\n");
+                mlog_flush(c);
+            }
+        }
         return;
     }
 
@@ -2957,7 +2998,19 @@ static void imsdcm_tick(SOCRATES_MODEM_CTX *c, const LARGE_INTEGER *now)
     if (!c || !now || !c->ims_enable) return;
     for (uint32_t i = 0u; i < IMSDCM_MAX_SESSIONS; ++i) {
         SOCRATES_IMS_SESSION *s = &c->ims_sess[i];
-        if (!s->used || s->pending_msg == 0u) continue;
+        if (!s->used) continue;
+        if (s->pending_msg == 0u) {
+            if (s->state == IMSDCM_STATE_MUX) {
+                if (ims_data_port_ready(c)) {
+                    if (!ims_wds_step(c, s)) ims_abort_session(c, s, 13u);
+                } else if (now->QuadPart >= s->deadline.QuadPart) {
+                    mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
+                    mlog_str(c, " waiting for IPA/DPM/NAS timed out\r\n");
+                    ims_abort_session(c, s, 13u);
+                }
+            }
+            continue;
+        }
         if (now->QuadPart < s->deadline.QuadPart) continue;
         mlog_str(c, "[IMS] slot="); mlog_u32(c, s->slot);
         mlog_str(c, " WDS timeout at "); mlog_str(c, ims_state_name(s->state));
@@ -2973,7 +3026,9 @@ static int ims_any_pending(SOCRATES_MODEM_CTX *c)
 {
     if (!c) return 0;
     for (uint32_t i = 0u; i < IMSDCM_MAX_SESSIONS; ++i) {
-        if (c->ims_sess[i].used && c->ims_sess[i].pending_msg != 0u) return 1;
+        if (c->ims_sess[i].used &&
+            (c->ims_sess[i].pending_msg != 0u ||
+             c->ims_sess[i].state == IMSDCM_STATE_MUX)) return 1;
     }
     return 0;
 }
@@ -3797,7 +3852,7 @@ static void handle_qrtr_packet(SOCRATES_MODEM_CTX *c, const uint8_t *pkt, uint32
             handle_ipa_cli_qmi(c, data, size);
         } else if (dst_port == PORT_IMSDCM) {
             imsdcm_handle_request(c, src_node, src_port, data, size);
-        } else if (dst_port == PORT_IMSWDS) {
+        } else if (dst_port == PORT_IMSWDS || dst_port == PORT_IMSWDS + 1u) {
             ims_wds_rx(c, src_node, src_port, data, size);
         } else if (dst_port == PORT_QMI_USER) {
             if (c->xfer_pending && size >= 7u && data[0] == RADIO_QMI_CTL_RESP &&
@@ -5654,10 +5709,19 @@ static int wms_get_transport_reg_status(SOCRATES_MODEM_CTX *c, uint8_t *status_o
     *status_out = 0xFFu;
     int ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_GET_TRANSPORT_REG, NULL, 0u, rx, &rlen,
                                  2000u, &qr, &qe);
-    if (!ok || qr != 0u || qe != 0u) return 0;
+    if (!ok || qr != 0u || qe != 0u) {
+        mlog_str(c, "[SMS] treg query failed qr="); mlog_u32(c, qr);
+        mlog_str(c, " qe="); mlog_u32(c, qe); mlog_str(c, "\r\n");
+        mlog_flush(c);
+        return 0;
+    }
     uint16_t l = 0u;
     const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x10u, &l);
-    if (!p || l < 1u) return 0;
+    if (!p || l < 1u) {
+        mlog_str(c, "[SMS] treg response missing TLV 0x10\r\n");
+        mlog_flush(c);
+        return 0;
+    }
     *status_out = p[0];
     return 1;
 }
@@ -5796,6 +5860,25 @@ static int nas_query_serving_sync(SOCRATES_MODEM_CTX *c, uint8_t *rx)
     return 1;
 }
 
+static void ims_log_tlv_types(SOCRATES_MODEM_CTX *c, const char *tag,
+                              const uint8_t *msg, uint32_t len)
+{
+    if (!c || !msg || len < 7u) return;
+    uint32_t end = 7u + (uint32_t)le16(msg + 5u);
+    if (end > len) end = len;
+    mlog_str(c, "[IMS] "); mlog_str(c, tag); mlog_str(c, " tlvs=");
+    for (uint32_t off = 7u; off + 3u <= end; ) {
+        uint8_t t = msg[off];
+        uint16_t l = le16(msg + off + 1u);
+        off += 3u;
+        mlog_u32(c, t); mlog_str(c, ":"); mlog_u32(c, l); mlog_str(c, " ");
+        if ((uint32_t)l > end - off) break;
+        off += l;
+    }
+    mlog_str(c, "\r\n");
+    mlog_flush(c);
+}
+
 /* Query IMSA for the IMS registration state and SMS-over-IMS readiness.
  * Outputs stay 0xFF when the service is absent or a query fails. */
 static void imsa_query_sms(SOCRATES_MODEM_CTX *c, uint32_t sub,
@@ -5818,19 +5901,35 @@ static void imsa_query_sms(SOCRATES_MODEM_CTX *c, uint32_t sub,
         mlog_str(c, " qe="); mlog_u32(c, qe); mlog_str(c, "\r\n");
         return;
     }
-    if (modem_qmi_xfer_sync(c, IMSA_SVC_ID, IMSA_MSG_GET_REG, NULL, 0u, rx, &rlen,
-                            2000u, &qr, &qe) && qr == 0u && qe == 0u && reg_out) {
-        uint16_t l = 0u;
-        const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x12u, &l);
-        if (p && l >= 4u) *reg_out = le32(p);
+    {
+        int ok = modem_qmi_xfer_sync(c, IMSA_SVC_ID, IMSA_MSG_GET_REG, NULL, 0u, rx, &rlen,
+                                     2000u, &qr, &qe);
+        if (!ok || qr != 0u || qe != 0u) {
+            mlog_str(c, "[IMS] IMSA get_reg failed qr="); mlog_u32(c, qr);
+            mlog_str(c, " qe="); mlog_u32(c, qe); mlog_str(c, "\r\n");
+            mlog_flush(c);
+        } else if (reg_out) {
+            uint16_t l = 0u;
+            const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x12u, &l);
+            if (p && l >= 4u) *reg_out = le32(p);
+            else { mlog_str(c, "[IMS] IMSA get_reg missing TLV 0x12\r\n"); ims_log_tlv_types(c, "get_reg", rx, rlen); }
+        }
     }
-    if (modem_qmi_xfer_sync(c, IMSA_SVC_ID, IMSA_MSG_GET_SRV, NULL, 0u, rx, &rlen,
-                            2000u, &qr, &qe) && qr == 0u && qe == 0u) {
-        uint16_t l = 0u;
-        const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x10u, &l);
-        if (p && l >= 4u && sms_out) *sms_out = le32(p);
-        p = radio_qmi_find_tlv(rx, rlen, 0x13u, &l);
-        if (p && l >= 4u && rat_out) *rat_out = le32(p);
+    {
+        int ok = modem_qmi_xfer_sync(c, IMSA_SVC_ID, IMSA_MSG_GET_SRV, NULL, 0u, rx, &rlen,
+                                     2000u, &qr, &qe);
+        if (!ok || qr != 0u || qe != 0u) {
+            mlog_str(c, "[IMS] IMSA get_srv failed qr="); mlog_u32(c, qr);
+            mlog_str(c, " qe="); mlog_u32(c, qe); mlog_str(c, "\r\n");
+            mlog_flush(c);
+        } else {
+            uint16_t l = 0u;
+            const uint8_t *p = radio_qmi_find_tlv(rx, rlen, 0x10u, &l);
+            if (p && l >= 4u) { if (sms_out) *sms_out = le32(p); }
+            else { mlog_str(c, "[IMS] IMSA get_srv missing TLV 0x10\r\n"); ims_log_tlv_types(c, "get_srv", rx, rlen); }
+            p = radio_qmi_find_tlv(rx, rlen, 0x13u, &l);
+            if (p && l >= 4u && rat_out) *rat_out = le32(p);
+        }
     }
 }
 
@@ -6323,6 +6422,8 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     uint16_t qr = 0xffffu, qe = 0xffffu;
     uint8_t sms_on_ims = 0u;
     uint32_t imsreg = 0xFFu, imssms = 0xFFu, imsrat = 0xFFu;
+    uint8_t lte_dom = 0xFFu, gsm_dom = 0xFFu, wcdma_dom = 0xFFu;
+    int smsdom_queried = 0;
 
     x->MessageReference = 0u;
     if (x->Format != SOCRATES_SMS_FORMAT_PDU || x->PduLen == 0u ||
@@ -6347,7 +6448,14 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
         }
         if (c->status.nas_rat == 12u) nr = 1u;
         imsa_query_sms(c, sub, &imsreg, &imssms, &imsrat, rx);
-        if (imsreg == 2u && imssms == 2u && nr) sms_on_ims = 1u;
+        (void)nas_get_sms_domain(c, &lte_dom, &gsm_dom, &wcdma_dom, rx);
+        smsdom_queried = 1;
+        /* Prefer NAS on LTE when the modem reports the 3GPP SMS domain.  Use
+         * IMS when NR5G is serving, or on LTE where the modem reports the SMS
+         * domain as IMS/non-3GPP (the previous card-2 LTE failure showed
+         * smsdom_lte=0 while WMS still needed IMS). */
+        uint32_t use_ims = (nr || (lte_dom != 0xFFu && lte_dom != 3u)) ? 1u : 0u;
+        if (imsreg == 2u && imssms == 2u && use_ims) sms_on_ims = 1u;
         mlog_str(c, "[IMS] SMS transport sub="); mlog_u32(c, sub);
         mlog_str(c, " reg=");
         if (imsreg == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imsreg);
@@ -6356,6 +6464,8 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
         mlog_str(c, " rat=");
         if (imsrat == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, imsrat);
         mlog_str(c, " nr="); mlog_u32(c, nr);
+        mlog_str(c, " smsdom_lte=");
+        if (lte_dom == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, lte_dom);
         mlog_str(c, " sms_on_ims="); mlog_u32(c, sms_on_ims);
         mlog_str(c, "\r\n"); mlog_flush(c);
     }
@@ -6367,8 +6477,9 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
         /* QMI WMS "SMS on IMS" (TLV 0x13).  Explicit FALSE forces the 3GPP
          * GW/NAS transport; TRUE tells WMS to use the modem's IMS transport.
          * With ImsEnable, TRUE is used only when IMSA reports IMS registered
-         * and SMS service ready while the serving RAT includes NR5G; LTE keeps
-         * using the proven NAS path. */
+         * and SMS service ready while either NR5G is serving or the modem
+         * reports a non-3GPP LTE SMS domain; LTE 3GPP keeps the proven NAS
+         * path. */
         tlen = wwan_tlv_add(tlvs, tlen, 0x13u, &sms_on_ims, 1u);
     }
     int sent = 0;
@@ -6415,13 +6526,15 @@ static void wms_send_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             diag_logged = 1;
             uint8_t treg = 0xFFu;
             uint8_t sready = 0xFFu, pcli = 0xFFu, wbind = 0xFFu;
-            uint8_t lte_dom = 0xFFu, gsm_dom = 0xFFu, wcdma_dom = 0xFFu;
             (void)nas_query_serving_sync(c, rx);
             (void)wms_get_transport_reg_status(c, &treg, rx);
             (void)wms_get_service_ready(c, &sready, rx);
             (void)wms_get_primary_client(c, &pcli, rx);
             (void)wms_get_subscription_binding(c, &wbind, rx);
-            (void)nas_get_sms_domain(c, &lte_dom, &gsm_dom, &wcdma_dom, rx);
+            if (!smsdom_queried) {
+                (void)nas_get_sms_domain(c, &lte_dom, &gsm_dom, &wcdma_dom, rx);
+                smsdom_queried = 1;
+            }
             mlog_str(c, "[SMS] send diag treg=");
             if (treg == 0xFFu) mlog_str(c, "?"); else mlog_u32(c, treg);
             mlog_str(c, " nas="); mlog_u32(c, c->status.nas_reg_state);
@@ -7047,7 +7160,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v2.3 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE+IMS START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v2.4 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE+IMS START ===\r\n");
     if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
     if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
     if (c->sms_force_lte) mlog_str(c, "[NAS] SmsForceLte=1: force LTE SMS test (until next power cycle)\r\n");
