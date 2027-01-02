@@ -26,7 +26,7 @@
 
 ---
 
-## P3 — 原生短信 SMS（a15 修复验证中）
+## P3 — 原生短信 SMS（a15 真机验证通过）
 
 - [x] `SocratesModem.sys`：QMI WMS（service `0x05`）客户端，支持 RAW_SEND / RAW_READ / DELETE / LIST_MESSAGES / MT 通知；WMS 绑定 primary 订阅并等待 UIM 主网关会话就绪。
 - [x] 双卡 MSISDN：QMI DMS `Get MSISDN`（始终绑定 primary 订阅）与 UIM `EF_MSISDN` 兜底读取（`GET_FILE_ATTRIBUTES` + `READ_RECORD`）；`SUBSCRIBER_READY_STATUS` 上报真实号码，日志不打印号码。
@@ -49,10 +49,10 @@
 - [x] a14 IMSDCM/IMSA 实现（2027-01-02）：注册表 `ImsEnable`（默认 0）；QRTR 公告 0x0302 实例1；处理 PDP_ACTIVATE/DEACTIVATE，按 SM8550 流程用独立 QRTR 客户端建立 embedded WDS IMS 承载（mux 5/6、profile、call type=1、订阅 1/2），回 IP；IMSA 查询（Bind/GetReg/GetSrv）后按“已注册+SMS FULL+服务 RAT 含 NR5G”设置 WMS TLV 0x13=TRUE，否则保持 NAS/FALSE；发送日志加 imsreg/imssms/imsrat/ims。版本 v2.3 / v3.2.2.0；主机仿真测试通过（PDP 激活 + WDS 8 步 + IPv4/IPv6 + 重复/非法 + 去激活 + 超时）。
 - [x] a14 真机（2027-01-03）：v2.3/v3.2.2.0、ImsEnable=1、SmsForceLte=1。IMSDCM 已被 Modem 使用：LINK_ADDR/SERVICE_ENABLE_STATUS/REGISTER_APP_STATE 后发出 PDP_ACTIVATE（apn=ims, fam=1, seq=100, profile=0xFFFF0004/0xFFFF0002, sub=1/slot=2/inst=2 与 sub=0/slot=1/inst=1，另有一次 sub=0/slot=2/inst=1）。驱动把打包 profile 当完整 32 位数、>254 拒绝，回 error 94，Modem 随即 PDP_DEACTIVATE/SUB_DESTROY，IMS 未建立；同时 Modem 在 IPA/DPM/NAS 就绪前发请求、并同时为两 SIM 激活；本次发送时 SmsForceLte=1、rat=8（实为 LTE），卡2 LTE 发送仍超时、smsdom_lte=0、treg=?。
 - [x] a15 修复（2027-01-03）：profile 拆为 index 低 16 位/type 高 16 位（type 0 或 0xFFFF）、放宽 sim_slot/sub 映射；接受激活后等待 IPA GSI+DPM+NAS 注册（<=30s）再建 WDS；每个 IMS 会话用独立 QRTR WDS 端口 8/9（双卡同时激活）；SMS-on-IMS 条件改为 (NR5G 或 LTE SMS 域 != 3GPP) && reg=2 && sms=2，LTE 3GPP 仍走 NAS；新增 IMSA GetReg/GetSrv qr/qe/TLV 与 WMS treg 失败诊断；发送前同步查 SMS 域。版本 v2.4 / v3.2.3.0，主机仿真测试全部通过。
-- [ ] a15 真机验证：安装 a15 确认 v2.4/v3.2.3.0；先删除 `SmsForceLte` 并**完整重启手机**（Modem 侧 until-power-cycle，否则仍在 LTE，无法测 5G），保留 `ImsEnable=1`；确认启动日志无 `[NAS] SmsForceLte`、有 `[IMS] ImsEnable=1` 与 `announced...`；观察 PDP_ACTIVATE 是否被接受、是否出现 `waiting for IPA/DPM/NAS`、两个 session 的 WDS 序列与 `activation ok ip=...`；在 5G 下测试卡1、卡2，检查 `[IMS] SMS transport ...`、`[SMS] raw send ok ... ims=1` 与 IMSA/treg 诊断；若卡2仍失败，按 IMSA/treg 的新日志继续定位。
-- [ ] a15 真机 LTE 对照（仅当 5G 仍失败时）：设 `SmsForceLte=1`，确认 `[NAS] SmsForceLte test ... ok=1`、Windows 4G（`ratifs=8`），两张卡切槽后各等 20–30 秒发送/接收；恢复时删除值并完整重启手机。
-- [ ] 依据 a15 结果决定下一步：若 IMS 注册成功且 `sms_on_ims=1` 可用，则 5G/卡2 的 IMS 路径成立；若卡2仍失败，查 IMSA/treg 的 qr/qe、WMS 订阅绑定与 SMS 域；若 IMS 注册仍失败，评估 IMSS（0x12）Set/Get IMS Service Enable Config（0x8F/0x90）或主机 IMS/SIP（范围较大）；若仍不可行，回退到 LTE/SmsForceLte 或评估 Modem `sms_domain_pref` NV（需单独评估/用户同意）。
-- [ ] 若 a15 的 Modem 内置 IMS 路径仍不通，评估主机 IMS/SIP 路径（范围较大；当前目标不含语音 IMS）。
+- [x] a15 真机验证（2027-01-03）：v2.4/v3.2.3.0、`ImsEnable=1`、已删除 `SmsForceLte` 并完整重启。5G NR SA（`nas=1/2/1 rat=12`、`ratifs=12`）：两个 `PDP_ACTIVATE` 均被接受（`pidx=2/4 ptype=65535`），两个订阅分别在 WDS 端口 8/9 建链并 `activation ok ... family=6`（IPv6）；IMSA 返回 `reg=2 sms=2`；发送日志 `[IMS] SMS transport sub=0 reg=2 sms=2 ... nr=1 sms_on_ims=1`、`[SMS] raw send ok len=15 ref=53 rat=12 nrat=1 ratifs=12 ims=1`。Net 日志在卡1（slot 0/CMCC）与卡2（slot 1/CUCC）均有 `SMS_SEND result=0 outlen=4` 及 `MT read` 接收记录。用户确认 5G 下两张卡均可收发。
+- [x] a15 无需 LTE 对照：5G 下两张卡已收发成功，`SmsForceLte` 未再启用；后续仍可把它当作可逆 LTE 排查/回退开关。
+- [x] 依据 a15 结果（2027-01-03）：IMS 注册成功且 `sms_on_ims=1`，Modem 内置 IMS 路径成立；a14 的 profile 误拒与 IPA/DPM/NAS 时序是最后两个阻塞点，5G NR SA 下卡1、卡2 均可收发短信。
+- [x] 无需再评估主机 IMS/SIP 路径：Modem 内置 IMS 已可用；主机 SIP/语音仍不在本目标内。
   后续线索：LM940 QMI 文档确认 RAW_SEND 省略 TLV 0x13 时 "WMS uses IMS whenever possible"；
   Qualcomm NV 项 `/nv/item_files/modem/mmode/sms_domain_pref`（00=不允许 IMS，01=IMS 优先）
   控制短信域偏好，但写 NV 与项目“零 UFS NV 写入”原则冲突，需单独评估；部分 5G SA 网络只支持
@@ -60,6 +60,6 @@
   Selection Preference (0x0033) TLV 0x11 Mode Preference（u16，LTE=0x10）+ TLV 0x17
   Change Duration 0（until next power cycle）；NAS Get System Info (0x004D) TLV 0x38 LTE
   SMS Domain（0=NoSMS、1=IMS、2=1X、3=3GPP）可用于确认 Modem 当前短信域。
-- [ ] a14 线索：Modem 内置 IMS 需要 AP 发布 QMI_IMSDCM 0x0302 并响应 PDP_ACTIVATE（UniXNU QcomSdx70Baseband 的 `XiguaImsDcmBearer.inc`/`QcomModemWdsSession.h`；Windows 侧见 frost-1256/spacewar-modem 的 `epiimsd`）。iOS 侧 SMS/IMS 还依赖闭源 CommCenter，无法直接移植。
-- [ ] 若仍需内置占位号或新版 SMS App 等替代方案，待明确确认后再加。
+- [x] a14 线索（已由 a15 验证）：Modem 内置 IMS 需要 AP 发布 QMI_IMSDCM 0x0302 并响应 PDP_ACTIVATE（UniXNU QcomSdx70Baseband 的 `XiguaImsDcmBearer.inc`/`QcomModemWdsSession.h`；Windows 侧见 frost-1256/spacewar-modem 的 `epiimsd`）。iOS 侧 SMS/IMS 还依赖闭源 CommCenter，无法直接移植。
+- [ ] 可选后续：若将 `ImsEnable` 默认开启（当前为 opt-in，默认 0）或继续改进 SMS App/占位号体验，另行确认后再做。
 - [ ] IMS/VoLTE 语音（不在当前目标内）。

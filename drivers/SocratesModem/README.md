@@ -86,7 +86,18 @@
   IMS subscription its own QRTR WDS client port (8/9) because both SIMs activate at once,
   and adds IMSA/transport query failure diagnostics. It uses SMS-over-IMS on LTE too when
   the NAS LTE SMS domain is non-3GPP (a14 SIM2 showed `smsdom_lte=0`), while LTE 3GPP
-  keeps NAS. Versions v2.4 / v3.2.3.0; device verification pending.
+  keeps NAS. Versions v2.4 / v3.2.3.0.
+* a15 hardware verification (2027-01-03): v2.4 / v3.2.3.0, `ImsEnable=1`, no
+  `SmsForceLte` and a full phone reboot (5G NR SA: `nas=1/2/1 rat=12`, `ratifs=12`).
+  Both `PDP_ACTIVATE` requests were accepted (`pidx=2/4 ptype=65535`), the two IMS
+  subscriptions built their WDS bearers on the per-session ports 8/9, and both
+  `activation ok` lines show IPv6 addresses. IMSA reported `reg=2 sms=2`; the send
+  path logged `[IMS] SMS transport sub=0 reg=2 sms=2 ... nr=1 sms_on_ims=1` and
+  `[SMS] raw send ok len=15 ref=53 rat=12 nrat=1 ratifs=12 ims=1`. The Net log
+  recorded `SMS_SEND` success (`result=0 outlen=4`) on both SIM1 (slot 0 / CMCC)
+  and SIM2 (slot 1 / CUCC) plus `MT read` entries for received messages. Native
+  SMS now works end to end on 5G NR SA for both cards; `ImsEnable` remains opt-in
+  (default 0) in this build.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
