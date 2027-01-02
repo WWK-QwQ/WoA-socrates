@@ -1,6 +1,6 @@
 # Socrates modem — SM8550 / Snapdragon X70 5G Bring-Up
 
-## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.3` / `SocratesNet v3.2.2.0`)
+## Native SMS over MBIM SMS + QMI WMS (`SocratesModem v2.4` / `SocratesNet v3.2.3.0`)
 
 * `SocratesModem.sys` v2.1 provides a QMI **WMS** (service `0x05`) client and reads the
   subscriber MSISDN through QMI **DMS Get MSISDN** (always bound to the primary
@@ -77,6 +77,16 @@
   the previous NAS path (and FALSE) is kept. This follows the SM8550 flow in UniXNU's
   QcomSdx70Baseband (`XiguaImsDcmBearer.inc`) and the Windows spacewar-modem `epiimsd`.
   Device verification pending; IMS/VoLTE voice remains out of scope.
+* a15 fixes the a14 device findings. The modem's `PDP_ACTIVATE` uses a packed u32
+  profile: low 16 bits are the profile index (2/4), high 16 bits the profile type
+  (`0xFFFF`). a14 validated the raw 32-bit value against 254 and rejected it, so the
+  modem deactivated/destroyed the IMS session. a15 splits index/type, accepts
+  subscription/sim_slot mismatches after the UIM primary-gw move, waits for IPA/DPM/NAS
+  readiness before starting WDS (the modem requests IMS before data connect), gives each
+  IMS subscription its own QRTR WDS client port (8/9) because both SIMs activate at once,
+  and adds IMSA/transport query failure diagnostics. It uses SMS-over-IMS on LTE too when
+  the NAS LTE SMS domain is non-3GPP (a14 SIM2 showed `smsdom_lte=0`), while LTE 3GPP
+  keeps NAS. Versions v2.4 / v3.2.3.0; device verification pending.
 * WMS also drops a transient NV-storage fallback and re-initializes for UIM once UIM is
   ready again (`[SMS] WMS reinit UIM`).
 * IMS/VoLTE voice is out of scope. See `TODO.md` P3 for the remaining items.
