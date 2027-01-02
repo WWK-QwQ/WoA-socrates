@@ -138,6 +138,7 @@ extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
 #define WMS_MSG_SET_EVENT_REPORT 0x0001u
 #define WMS_MSG_RAW_SEND         0x0020u
 #define WMS_MSG_RAW_READ         0x0022u
+#define WMS_MSG_MODIFY_TAG       0x0023u
 #define WMS_MSG_DELETE           0x0024u
 #define WMS_MSG_LIST_MESSAGES    0x0031u
 #define WMS_MSG_SET_ROUTES       0x0032u
@@ -6052,6 +6053,40 @@ static int wms_raw_read(SOCRATES_MODEM_CTX *c, uint8_t storage, uint32_t msg_idx
     return 1;
 }
 
+/* WMS Modify Tag (0x0023): set a stored message's read state.  MBIM has no
+ * separate "mark read" command, so the host reading a message through
+ * SMS_READ (in particular flag=NEW) must be reflected in the modem storage;
+ * otherwise every reboot or SIM switch returns the same old messages as new.
+ * Input: TLV 0x01 = {storage u8, memory index u32, message tag u8},
+ *        TLV 0x10 = message mode (GSM/WCDMA). */
+static int wms_modify_tag(SOCRATES_MODEM_CTX *c, uint8_t storage, uint32_t msg_idx,
+                          uint8_t new_tag, uint8_t *rx, uint16_t *qr_out, uint16_t *qe_out)
+{
+    uint8_t tlvs[32];
+    uint8_t id[6];
+    uint8_t mode = WMS_MODE_GW;
+    uint32_t tlen, rlen = 0u;
+    uint16_t qr = 0xffffu, qe = 0xffffu;
+
+    id[0] = storage;
+    put32(id + 1u, msg_idx);
+    id[5] = new_tag;
+    tlen = wwan_tlv_add(tlvs, 0u, 0x01u, id, 6u);
+    tlen = wwan_tlv_add(tlvs, tlen, 0x10u, &mode, 1u);
+    int ok = modem_qmi_xfer_sync(c, WMS_SVC_ID, WMS_MSG_MODIFY_TAG, tlvs, tlen, rx, &rlen,
+                                 2000u, &qr, &qe);
+    if (qr_out) *qr_out = qr;
+    if (qe_out) *qe_out = qe;
+    if (!ok || qr != 0u || qe != 0u) {
+        mlog_str(c, "[SMS] mark read idx="); mlog_u32(c, msg_idx + 1u);
+        mlog_str(c, " qr="); mlog_u32(c, qr);
+        mlog_str(c, " qe="); mlog_u32(c, qe);
+        mlog_str(c, "\r\n"); mlog_flush(c);
+        return 0;
+    }
+    return 1;
+}
+
 static int wms_list_request(SOCRATES_MODEM_CTX *c, uint32_t storage, uint8_t tag, int has_tag,
                             uint8_t *rx, uint32_t *rlen_out)
 {
@@ -6351,6 +6386,8 @@ static void wms_read_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
     uint32_t rlen = 0u;
     uint32_t idxs[SOCRATES_SMS_MAX_RECORDS];
     uint32_t nidx = 0u;
+    uint32_t new_cnt = 0u, marked = 0u, mark_fail = 0u;
+    int mark_abort = 0;
 
     x->Count = 0u;
     if (x->Format != SOCRATES_SMS_FORMAT_PDU || x->Flag > SOCRATES_SMS_FLAG_DRAFT ||
@@ -6374,7 +6411,18 @@ static void wms_read_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
         x->Records[0].PduLen = plen;
         memcpy(x->Records[0].Pdu, pdu, plen);
         x->Count = 1u;
+        if (tag == WMS_TAG_MT_NOT_READ) {
+            uint16_t mqr = 0xffffu, mqe = 0xffffu;
+            new_cnt++;
+            if (wms_modify_tag(c, (uint8_t)c->sms_storage, x->Index - 1u,
+                               WMS_TAG_MT_READ, rx, &mqr, &mqe)) marked++;
+            else mark_fail++;
+        }
         x->Status = SOCRATES_SMS_STATUS_OK;
+        mlog_str(c, "[SMS] read flag="); mlog_u32(c, x->Flag);
+        mlog_str(c, " count=1 new="); mlog_u32(c, new_cnt);
+        mlog_str(c, " marked="); mlog_u32(c, marked);
+        mlog_str(c, "\r\n"); mlog_flush(c);
         return;
     }
 
@@ -6407,10 +6455,26 @@ static void wms_read_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
         r->PduLen = plen;
         memcpy(r->Pdu, pdu, plen);
         x->Count++;
+        if (tag == WMS_TAG_MT_NOT_READ) {
+            uint16_t mqr = 0xffffu, mqe = 0xffffu;
+            new_cnt++;
+            if (mark_abort) {
+                mark_fail++;
+            } else if (wms_modify_tag(c, (uint8_t)c->sms_storage, idxs[i],
+                                      WMS_TAG_MT_READ, rx, &mqr, &mqe)) {
+                marked++;
+            } else {
+                mark_fail++;
+                if (mqr == 0xffffu && mqe == 0xffffu) mark_abort = 1;
+            }
+        }
     }
     x->Status = SOCRATES_SMS_STATUS_OK;
     mlog_str(c, "[SMS] read flag="); mlog_u32(c, x->Flag);
     mlog_str(c, " count="); mlog_u32(c, x->Count);
+    mlog_str(c, " new="); mlog_u32(c, new_cnt);
+    mlog_str(c, " marked="); mlog_u32(c, marked);
+    mlog_str(c, " markfail="); mlog_u32(c, mark_fail);
     mlog_str(c, "\r\n"); mlog_flush(c);
 }
 
@@ -6717,15 +6781,17 @@ static void wms_poll_locked(SOCRATES_MODEM_CTX *c, SOCRATES_SMS_XFER *x, uint8_t
             uint8_t tag = 0u, pdu[SOCRATES_SMS_MAX_PDU];
             uint32_t plen = 0u;
             if (mem_idx == 0xFFFFFFFFu) continue;
-            if (wms_raw_read(c, storage, mem_idx, &tag, pdu, &plen, rx) &&
-                x->EventCount + 2u <= SOCRATES_SMS_MAX_EVENTS) {
+            if (!wms_raw_read(c, storage, mem_idx, &tag, pdu, &plen, rx)) continue;
+            /* Stored messages are announced with SMS_MESSAGE_STORE_STATUS only:
+             * the Windows SMS stack then reads them by index (SMS_READ flag=INDEX).
+             * Also emitting an unsolicited SMS_READ for the same stored message
+             * delivered it twice.  Skip messages that are already marked read
+             * (e.g. a repeated WMS event for an old message). */
+            mlog_str(c, "[SMS] MT idx="); mlog_u32(c, mem_idx + 1u);
+            mlog_str(c, " tag="); mlog_u32(c, tag); mlog_str(c, "\r\n");
+            mlog_flush(c);
+            if (tag == WMS_TAG_MT_NOT_READ && x->EventCount < SOCRATES_SMS_MAX_EVENTS) {
                 SOCRATES_SMS_EVENT *e = &x->Events[x->EventCount++];
-                e->Kind = SOCRATES_SMS_EVT_READ;
-                e->Index = mem_idx + 1u;
-                e->Status = wms_tag_to_mbim(tag);
-                e->PduLen = plen;
-                memcpy(e->Pdu, pdu, plen);
-                e = &x->Events[x->EventCount++];
                 e->Kind = SOCRATES_SMS_EVT_STORE;
                 e->Index = mem_idx + 1u;
                 e->Status = SOCRATES_SMS_STORE_NEW;
@@ -7160,7 +7226,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
 
     g_ctx = c;
     modem_net_bridge_init(c);
-    mlog_str(c, "=== SocratesModem Resident Driver v2.4 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE+IMS START ===\r\n");
+    mlog_str(c, "=== SocratesModem Resident Driver v2.5 SMS+MSISDN+PRIMARYSUB+UIM+FALLBACK+RETRY+WMSINIT+NOIMS+LTE+IMS START ===\r\n");
     if (c->fallback_msisdn[0][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=1 configured\r\n");
     if (c->fallback_msisdn[1][0] != '\0') mlog_str(c, "[MODEM] fallback MSISDN slot=2 configured\r\n");
     if (c->sms_force_lte) mlog_str(c, "[NAS] SmsForceLte=1: force LTE SMS test (until next power cycle)\r\n");

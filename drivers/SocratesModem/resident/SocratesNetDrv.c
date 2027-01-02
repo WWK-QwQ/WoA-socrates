@@ -1149,6 +1149,8 @@ static uint32_t SnetHandleSmsCommand(SNET_DEVICE_CTX *d, uint32_t cid, uint32_t 
         xf->Index = idx;
         if (!SnetCallModemSms(d, xf)) return MBIM_STATUS_FAILURE;
         if (xf->Status != SOCRATES_SMS_STATUS_OK) return SnetSmsMapStatus(xf->Status);
+        SnetLogStr(d, "[MBIM SMS] read flag="); SnetLogU32(d, flag);
+        SnetLogStr(d, " count="); SnetLogU32(d, xf->Count); SnetLogStr(d, "\r\n");
         *out_len = SnetBuildSmsReadInfo(xf, info, cap);
         return MBIM_STATUS_SUCCESS;
     }
@@ -1233,6 +1235,8 @@ static VOID SnetPollSmsEvents(SNET_DEVICE_CTX *d)
             mbim_wr32(info, e->Status);
             mbim_wr32(info + 4u, e->Index);
             SnetSendUnsolicited(d, kUuidSms, MBIM_CID_SMS_MESSAGE_STORE_STATUS, info, 8u);
+            SnetLogStr(d, "[MBIM SMS] store flag="); SnetLogU32(d, e->Status);
+            SnetLogStr(d, " idx="); SnetLogU32(d, e->Index); SnetLogStr(d, "\r\n");
         }
     }
     if (n > 0u) SnetLogFlush(d);
@@ -2111,7 +2115,7 @@ static NTSTATUS SnetDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&d->WorkerThread, NULL);
     ZwClose(th);
 
-    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.2.3.0 SMS+MSISDN START ===\r\n");
+    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.2.4.0 SMS+MSISDN START ===\r\n");
     SnetLogFlush(d);
     return STATUS_SUCCESS;
 }
